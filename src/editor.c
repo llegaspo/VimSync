@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Vim and Neovim both expose their built-in functions through vim.call(). */
 static void call(lua_State *L, const char *name, int nargs, int results)
 {
     int first = lua_gettop(L) - nargs + 1;
@@ -17,6 +18,10 @@ static void call(lua_State *L, const char *name, int nargs, int results)
     lua_call(L, nargs + 1, results);
 }
 
+#ifdef VIMSYNC_NVIM
+/* Neovim converts plain Lua tables to editor Lists and Dicts itself. */
+static void vim_container(lua_State *L, const char *kind) { (void)L; (void)kind; }
+#else
 /* Vim represents Lists and Dicts as userdata. */
 static void vim_container(lua_State *L, const char *kind)
 {
@@ -26,6 +31,7 @@ static void vim_container(lua_State *L, const char *kind)
     lua_insert(L, -2);
     lua_call(L, 1, 1);
 }
+#endif
 
 static long number(lua_State *L)
 {
@@ -37,7 +43,13 @@ static long number(lua_State *L)
 void editor_command(lua_State *L, const char *command)
 {
     lua_getglobal(L, "vim");
+#ifdef VIMSYNC_NVIM
+    lua_getfield(L, -1, "api");
+    lua_remove(L, -2);
+    lua_getfield(L, -1, "nvim_command");
+#else
     lua_getfield(L, -1, "command");
+#endif
     lua_remove(L, -2);
     lua_pushstring(L, command);
     lua_call(L, 1, 0);
