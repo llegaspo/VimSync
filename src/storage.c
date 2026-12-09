@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "merge.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -117,6 +118,12 @@ static int store_text(int dir, const char *dest, const char *text, mode_t mode)
     return fsync(dir);
 }
 
+static const char *recent_text(const struct document *doc, uint32_t revision)
+{
+    size_t slot = revision % VS_KEEP;
+    return doc->recent[slot] && doc->recent_revision[slot] == revision ? doc->recent[slot] : NULL;
+}
+
 int document_commit(struct document *doc, char **new_text, uint32_t base, char error[VS_ERROR])
 {
     struct stat st;
@@ -127,6 +134,17 @@ int document_commit(struct document *doc, char **new_text, uint32_t base, char e
     if (!matches) {
         snprintf(error, VS_ERROR, "File changed outside VimSync; rejoin to load the disk version");
         return -1;
+    }
+    /* An edit written against an older revision is merged with what was committed since.
+     * If both change the same lines, the newer edit wins and a conflict copy keeps the rest. */
+    int conflict = 0;
+    if (base != doc->revision) {
+        const char *base_text = recent_text(doc, base);
+        char *merged = NULL;
+        int rc = base_text ? merge3(base_text, *new_text, doc->text, &merged) : 1;
+        if (rc < 0) { snprintf(error, VS_ERROR, "Out of memory while merging"); return -1; }
+        if (rc == 0) { free(*new_text); *new_text = merged; }
+        else conflict = 1;
     }
     if (!strcmp(*new_text, doc->text)) return 0;
     if (!(st.st_mode & 0222) || faccessat(doc->dir, doc->name, W_OK, 0) < 0) {
@@ -143,13 +161,16 @@ int document_commit(struct document *doc, char **new_text, uint32_t base, char e
     close(history);
     if (archive < 0) return file_error(error, "Open document history");
     int result = store_text(archive, "previous", doc->text, 0600);
-    if (result == 0 && base != doc->revision) result = store_text(archive, NULL, doc->text, 0600);
+    if (result == 0 && conflict) result = store_text(archive, NULL, doc->text, 0600);
     int err = errno;
     close(archive);
     if (result < 0) { errno = err; return file_error(error, "Save recovery copy"); }
     if (store_text(doc->dir, doc->name, *new_text, st.st_mode & 0777) < 0)
         return file_error(error, "Commit file");
-    free(doc->text);
+    size_t slot = doc->revision % VS_KEEP;
+    free(doc->recent[slot]);
+    doc->recent[slot] = doc->text;
+    doc->recent_revision[slot] = doc->revision;
     doc->text = *new_text;
     *new_text = NULL;
     ++doc->revision;
@@ -160,5 +181,6 @@ void document_close(struct document *doc)
 {
     close(doc->dir);
     free(doc->text);
+    for (size_t i = 0; i < VS_KEEP; ++i) free(doc->recent[i]);
     *doc = (struct document){0};
 }

@@ -1,4 +1,5 @@
 #include "editor.h"
+#include "merge.h"
 
 #include <errno.h>
 #include <lauxlib.h>
@@ -112,31 +113,42 @@ static int receive_state(lua_State *L, struct frame *f, char *error)
     if (f->type == FAILURE) { snprintf(error, VS_ERROR, "%s", f->body); return -1; }
     int ack = f->type == SAVED;
     if ((!ack && f->type != STATE) || !f->revision || f->revision < session.revision ||
-        (ack && (!session.sent || strcmp(session.sent, f->body))) || !text_valid(f->body, f->length)) {
+        (ack && !session.sent) || !text_valid(f->body, f->length)) {
         strcpy(error, "Invalid server snapshot"); return -1;
     }
     int initial = !session.buf;
     if (initial) {
         session.buf = editor_new(L, session.address);
-        session.local = copy(L, "");
-    }
-    if (!ack && !initial && strcmp(session.local, f->body) &&
-        strcmp(session.local, session.canonical) && (session.dirty || session.sent)) {
-        if (rescue(L, session.local) < 0) {
-            strcpy(error, "Could not preserve local edits before a remote replacement");
-            return -1;
+        session.local = copy(L, f->body);
+        session.canonical = copy(L, "");
+        editor_replace(L, session.buf, session.local);
+    } else {
+        /* The acknowledgement of an edit in flight carries everything the server committed
+         * before it, merged with that edit, so a peer snapshot in between is skipped. */
+        if (!ack && session.sent) return 0;
+        /* Merge the server's text into the buffer, keeping typing the server hasn't seen.
+         * An acknowledgement is compared with the text that was sent, a peer snapshot with
+         * the last server text this buffer was built on. */
+        char *merged;
+        int rc = merge3(ack ? session.sent : session.canonical, session.local, f->body, &merged);
+        if (rc < 0) { strcpy(error, "Out of memory while merging"); return -1; }
+        if (rc > 0) {
+            /* Both sides changed the same lines: show the server's text, as everyone else
+             * sees it, and keep this editor's version in a draft. */
+            if (rescue(L, session.local) < 0) {
+                strcpy(error, "Could not preserve local edits before a remote replacement");
+                return -1;
+            }
+            merged = copy(L, f->body);
         }
+        int changed = strcmp(merged, session.local) != 0;
+        free(session.local);
+        session.local = merged;
+        if (changed) editor_replace(L, session.buf, session.local);
     }
-    /* An acknowledgement of an older local snapshot must never erase newer typing. */
-    if (!ack || !session.dirty) {
-        if (initial || strcmp(session.local, f->body)) {
-            editor_replace(L, session.buf, f->body);
-            free(session.local);
-            session.local = copy(L, f->body);
-        } else editor_modified(L, session.buf, 0);
-        session.stamp = editor_stamp(L, session.buf);
-        session.dirty = 0;
-    }
+    session.stamp = editor_stamp(L, session.buf);
+    session.dirty = strcmp(session.local, f->body) != 0;
+    editor_modified(L, session.buf, session.dirty);
     free(session.canonical);
     session.canonical = f->body;
     f->body = NULL;
@@ -236,6 +248,8 @@ static int connect_editor(lua_State *L)
     return 1;
 }
 
+/* Waits up to 2.5 s for the server to acknowledge everything typed so far.
+ * Returns 0 when it has, 1 while still waiting, -1 after the session failed. */
 static int flush(lua_State *L)
 {
     int64_t until = now_ms() + 2500;
@@ -244,22 +258,28 @@ static int flush(lua_State *L)
         if (!session.dirty && !session.sent && !bytes_size(&session.wire.output)) return 0;
         if (drive(L, 50) < 0) return -1;
     } while (now_ms() < until);
-    failed(L, "Save acknowledgement timed out");
-    return -1;
+    return 1;
 }
 
 static int save(lua_State *L)
 {
     if (session.busy || session.fd < 0 || session.buf != luaL_checkinteger(L, 1))
         return luaL_error(L, "Disconnected buffer. Use :write! /path/to/draft");
-    if (flush(L) < 0) return luaL_error(L, "%s", status_note);
+    int rc = flush(L);
+    if (rc < 0) return luaL_error(L, "%s", status_note);
+    /* A slow server is not a lost one: keep syncing, and disconnect only on the 10 s timeout. */
+    if (rc > 0) return luaL_error(L, "The server has not confirmed the save yet; VimSync keeps syncing in the background");
     return 0;
 }
 
 static int disconnect_editor(lua_State *L)
 {
     if (session.fd < 0 || session.busy) return 0;
-    if (session.buf && flush(L) < 0) return 0;
+    if (session.buf) {
+        int rc = flush(L);
+        if (rc < 0) return 0;
+        if (rc > 0) { failed(L, "Save acknowledgement timed out"); return 0; }
+    }
     release(L);
     strcpy(status_note, "Disconnected");
     return 0;

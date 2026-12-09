@@ -1,3 +1,4 @@
+#include "merge.h"
 #include "server.h"
 
 #include <dirent.h>
@@ -17,7 +18,7 @@
 
 enum { FIXTURE_CLIENTS = 20, TIMEOUT = 6000 };
 static char root[] = "/tmp/vimsync-test-XXXXXX", shared[256], other[256], port[16];
-static char server_bin[PATH_MAX], launcher[PATH_MAX], plugin[PATH_MAX], test_plugin[PATH_MAX];
+static char server_bin[PATH_MAX], launcher[PATH_MAX], test_plugin[PATH_MAX];
 static const char *editor_bin;
 static int tcp, next_client, pairs[FIXTURE_CLIENTS][2], terminal_fd[2] = {-1, -1};
 static pid_t server_pid, editors[2];
@@ -235,6 +236,38 @@ static void check_rejected(const char *path)
     leave_client(&c);
 }
 
+static void merge_case(int line, const char *base, const char *ours, const char *theirs,
+                       int rc, const char *want)
+{
+    char *out = NULL;
+    int got = merge3(base, ours, theirs, &out);
+    if (got != rc || (want && (!out || strcmp(out, want)))) {
+        fprintf(stderr, "merge3 returned %d <%s>, expected %d <%s>\n", got, out ? out : "", rc, want ? want : "");
+        fail("line merge", line);
+    }
+    free(out);
+}
+
+static void merge_checks(void)
+{
+    /* Typing on neighbouring lines, as two people do in a live session. */
+    merge_case(__LINE__, "line one\nline two\n", "line oneaa\nline two\n", "line one\nline twobb\n",
+               0, "line oneaa\nline twobb\n");
+    merge_case(__LINE__, "top\nmiddle\n", "top\nmiddleXYZ\n", "NEW\ntop\nmiddle\n", 0, "NEW\ntop\nmiddleXYZ\n");
+    merge_case(__LINE__, "a\nb\nc\nd\n", "b\nc\nd\n", "a\nb\nc\n", 0, "b\nc\n");
+    merge_case(__LINE__, "a\nb\nc\n", "A\nb\nc!\n", "A\nb\nc\n", 0, "A\nb\nc!\n");
+    merge_case(__LINE__, "a\r\nb\r\n", "a!\r\nb\r\n", "a\r\nb?\r\n", 0, "a!\r\nb?\r\n");
+    merge_case(__LINE__, "a\nb", "a!\nb", "a\nb?", 0, "a!\nb?");
+    merge_case(__LINE__, "", "x\n", "", 0, "x\n");
+    /* Changes with no single right answer. */
+    merge_case(__LINE__, "x\n", "xa\n", "xb\n", 1, NULL);
+    merge_case(__LINE__, "a\n", "a\nb\n", "a\nc\n", 1, NULL);
+    merge_case(__LINE__, "a\nb\nc\n", "a\nc\n", "a\nB\nc\n", 1, NULL);
+    merge_case(__LINE__, "", "x\n", "y\n", 1, NULL);
+    merge_case(__LINE__, "a\nb", "a\r\nb", "a\nb\nc", 1, NULL);
+    puts("PASS line-based three-way merge");
+}
+
 static void unit_checks(void)
 {
     struct target t;
@@ -245,7 +278,7 @@ static void unit_checks(void)
     CHECK(text_valid("é\r\n", 4) && text_valid("", 0) && !text_valid("\xc0\x80", 2) &&
           !text_valid("\xed\xa0\x80", 3) && !text_valid("x\0y", 3) && !text_valid("a\nb\r\n", 5));
     struct wire w = {0};
-    const unsigned char raw[] = {'V','S',1,EDIT,0,0,0,3,0,0,0,7,'a','b','c'};
+    const unsigned char raw[] = {'V','S',VS_PROTOCOL,EDIT,0,0,0,3,0,0,0,7,'a','b','c'};
     struct frame f;
     for (size_t i = 0; i < sizeof(raw); ++i) {
         CHECK(bytes_add(&w.input, raw + i, 1) == 0);
@@ -256,10 +289,31 @@ static void unit_checks(void)
     CHECK(bytes_add(&w.input, raw, sizeof(raw)) == 0 && bytes_add(&w.input, raw, sizeof(raw)) == 0);
     CHECK(wire_next(&w, &f) == 1); free(f.body);
     CHECK(wire_next(&w, &f) == 1); free(f.body);
-    unsigned char large[] = {'V','S',1,EDIT,0xff,0xff,0xff,0xff,0,0,0,0};
+    unsigned char large[] = {'V','S',VS_PROTOCOL,EDIT,0xff,0xff,0xff,0xff,0,0,0,0};
     CHECK(bytes_add(&w.input, large, sizeof(large)) == 0 && wire_next(&w, &f) < 0);
     wire_free(&w);
+    const unsigned char old[] = {'V','S',1,EDIT,0,0,0,0,0,0,0,1};
+    CHECK(bytes_add(&w.input, old, sizeof(old)) == 0 && wire_next(&w, &f) < 0 && errno == EPROTONOSUPPORT);
+    wire_free(&w);
     puts("PASS protocol framing, size limits, endpoint parsing and UTF-8");
+}
+
+/* Counts conflict copies, and how many of them hold the given text. */
+static int conflict_copies(const char *history, const char *text, int *matching)
+{
+    DIR *dir = opendir(history);
+    CHECK(dir);
+    int count = 0;
+    *matching = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) if (!strncmp(entry->d_name, "conflict-", 9)) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", history, entry->d_name);
+        ++count;
+        *matching += contents(path, text);
+    }
+    closedir(dir);
+    return count;
 }
 
 static void server_checks(void)
@@ -276,15 +330,8 @@ static void server_checks(void)
     snprintf(history, sizeof(history), "%s/.vimsync-history/shared notes.txt", root);
     snprintf(path, sizeof(path), "%s/previous", history);
     CHECK(contents(path, "first writer\n"));
-    DIR *dir = opendir(history);
-    CHECK(dir);
-    int conflicts = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir))) if (!strncmp(entry->d_name, "conflict-", 9)) {
-        snprintf(path, sizeof(path), "%s/%s", history, entry->d_name);
-        CHECK(contents(path, "first writer\n")); ++conflicts;
-    }
-    closedir(dir); CHECK(conflicts == 1);
+    int matching;
+    CHECK(conflict_copies(history, "first writer\n", &matching) == 1 && matching == 1);
     struct client late = join(shared, 3, "second writer\n");
     send_message(&late, EDIT, 3, "second writer\n");
     expect(&late, SAVED, 3, "second writer\n");
@@ -302,8 +349,23 @@ static void server_checks(void)
     CHECK(stat(shared, &st) == 0 && (st.st_mode & 0777) == 0640);
     send_message(&late, EDIT, 6, "future"); expect(&late, FAILURE, 0, NULL);
     leave_client(&late);
+    /* Edits from the same base to different lines merge with no conflict copy. */
+    send_message(&a, EDIT, 5, "mañana!\r\nlast");
+    expect(&a, SAVED, 6, "mañana!\r\nlast"); expect(&b, STATE, 6, "mañana!\r\nlast");
+    send_message(&b, EDIT, 5, "mañana\r\nlast?");
+    expect(&a, STATE, 7, "mañana!\r\nlast?"); expect(&b, SAVED, 7, "mañana!\r\nlast?");
+    CHECK(contents(shared, "mañana!\r\nlast?"));
+    CHECK(conflict_copies(history, "", &matching) == 1);
+    /* Edits from the same base to the same line: the later one wins and a copy keeps the other. */
+    send_message(&a, EDIT, 6, "mañana!\r\nLAST");
+    expect(&a, SAVED, 8, "mañana!\r\nLAST"); expect(&b, STATE, 8, "mañana!\r\nLAST");
+    CHECK(conflict_copies(history, "mañana!\r\nlast?", &matching) == 2 && matching == 1);
+    /* An edit whose base already contains every change is acknowledged without a new revision. */
+    send_message(&b, EDIT, 7, "mañana!\r\nlast?");
+    expect(&b, SAVED, 8, "mañana!\r\nLAST");
+    CHECK(wait_ready(a.fd, POLLIN, 80) == 0);
     put(shared, "external\n");
-    send_message(&a, EDIT, 5, "accidental overwrite");
+    send_message(&a, EDIT, 8, "accidental overwrite");
     expect(&a, FAILURE, 0, NULL); expect(&b, FAILURE, 0, NULL);
     CHECK(contents(shared, "external\n"));
     leave_client(&a); leave_client(&b); leave_client(&isolated);
@@ -330,7 +392,7 @@ static void server_checks(void)
     expect(&empty, FAILURE, 0, NULL);
     CHECK(contents(path, "") && contents(blocked, "occupied"));
     leave_client(&empty);
-    puts("PASS concurrent writers, backups, late join, isolation, persistence and rejected files");
+    puts("PASS concurrent writers, line merges, backups, late join, isolation, persistence and rejected files");
 }
 
 static void start_editor(int index, int transport, int launcher_only)
@@ -349,21 +411,21 @@ static void start_editor(int index, int transport, int launcher_only)
             setenv("VIMSYNC_TEST_FD", number, 1);
         }
         setenv("TERM", "xterm", 1);
-        setenv("NVIM_NOTTYFAST", "1", 1);
+        /* Keep the developer's own editor configuration and state out of the test. */
+        setenv("XDG_CONFIG_HOME", root, 1);
+        setenv("XDG_STATE_HOME", root, 1);
+        setenv("XDG_DATA_HOME", root, 1);
+        setenv("XDG_CACHE_HOME", root, 1);
         setenv("VIMINIT", "set nomore shortmess+=I noshowmode noruler laststatus=0 viminfofile=NONE", 1);
         setenv("TMPDIR", root, 1);
-        setenv("XDG_STATE_HOME", root, 1);
-        setenv("XDG_CACHE_HOME", root, 1);
-        setenv("XDG_DATA_HOME", root, 1);
-        setenv("XDG_CONFIG_HOME", root, 1);
-        setenv("VS_TEST_MODULE", tcp ? plugin : test_plugin, 1);
         setenv("VS_TEST_PROBE", probe, 1);
-        setenv("VS_TEST_ADDR", address, 1);
         if (launcher_only || tcp) {
-            execl(launcher, launcher, !strcmp(editor_bin, "vim") ? "--vim" : "--nvim",
+            execl(launcher, launcher, !strcmp(editor_bin, "nvim") ? "--nvim" : "--vim",
                   launcher_only ? NULL : address, (char *)NULL);
             _exit(126);
         }
+        setenv("VS_TEST_MODULE", test_plugin, 1);
+        setenv("VS_TEST_ADDR", address, 1);
         execlp(editor_bin, editor_bin, "-u", "NONE", "-i", "NONE", "-n",
                "--cmd", "set shortmess+=I noshowmode noruler laststatus=0 nomore background=dark",
                "-c", "lua assert(package.loadlib(os.getenv('VS_TEST_MODULE'),'luaopen_vimsync'))()",
@@ -430,11 +492,15 @@ static void editor_checks(void)
     start_editor(0, tcp ? -1 : client(), 0); start_editor(1, tcp ? -1 : client(), 0);
     expect_buffer(0, "seed\nlast");
     expect_buffer(1, "seed\nlast");
+    keys(1, ":let g:probe_timer = timer_start(50, {-> writefile([mode()] + getline(1,'$'), "
+            "$VS_TEST_PROBE, 'b')}, {'repeat': -1})\ri");
     keys(0, "gg0iLIVE ");
     await_file(shared, "LIVE seed\r\nlast");
-    expect_buffer(1, "LIVE seed\nlast");
+    char insert_probe[400];
+    snprintf(insert_probe, sizeof(insert_probe), "%s/editor-1", root);
+    await_file(insert_probe, "i\nLIVE seed\nlast");
     keys(0, "\033");
-    keys(1, "Gdd");
+    keys(1, "\033:call timer_stop(g:probe_timer)\rGdd");
     await_file(shared, "LIVE seed");
     expect_buffer(0, "LIVE seed");
     keys(0, ":tabprevious\riunrelated\033");
@@ -459,17 +525,79 @@ static void editor_checks(void)
     expect_buffer(0, winner); expect_buffer(1, winner);
     leave_client(&observer);
 
-    char final[64], quit[80];
-    snprintf(final, sizeof(final), "%s final", winner);
+    /* Queue edits to different lines against the same base: the server merges them. */
+    char disk[64], lines[64];
+    keys(1, "obottom\033");
+    snprintf(disk, sizeof(disk), "%s\r\nbottom", winner);
+    snprintf(lines, sizeof(lines), "%s\nbottom", winner);
+    await_file(shared, disk);
+    expect_buffer(0, lines);
+    CHECK(kill(server_pid, SIGSTOP) == 0);
+    CHECK(waitpid(server_pid, &status, WUNTRACED) == server_pid && WIFSTOPPED(status));
+    keys(0, "ggA top\033"); keys(1, "GA end\033");
+    probe(0, saving, "saving"); probe(1, saving, "saving");
+    CHECK(kill(server_pid, SIGCONT) == 0);
+    snprintf(disk, sizeof(disk), "%s top\r\nbottom end", winner);
+    snprintf(lines, sizeof(lines), "%s top\nbottom end", winner);
+    await_file(shared, disk);
+    expect_buffer(0, lines); expect_buffer(1, lines);
+
+    char saved[96], final[96], quit[128], save_probe[400];
+    snprintf(saved, sizeof(saved), "%s top saved\r\nbottom end", winner);
+    snprintf(save_probe, sizeof(save_probe), "%s/editor-0", root);
+    keys(0, "A saved\033:write | call writefile([string(&modified)], $VS_TEST_PROBE, 'b')\r");
+    await_file(save_probe, "0");
+    await_file(shared, saved);
+    snprintf(lines, sizeof(lines), "%s top saved\nbottom end", winner);
+    expect_buffer(1, lines);
+
+    snprintf(final, sizeof(final), "%s top saved final\r\nbottom end", winner);
     snprintf(quit, sizeof(quit), "%s on exit", final);
     keys(0, "A final\033:wq\r");
     /* :wq closes the shared tab and leaves the unrelated tab open. */
     await_file(shared, final);
-    expect_buffer(1, final);
+    snprintf(lines, sizeof(lines), "%s top saved final\nbottom end", winner);
+    expect_buffer(1, lines);
     keys(0, ":qa!\r"); wait_editor(0);
     keys(1, "A on exit\033:qa!\r"); wait_editor(1);
     CHECK(contents(shared, quit));
-    puts("PASS two editor processes: live Insert mode, Normal mode, concurrent replacements, background buffer and immediate quit");
+    puts("PASS two editor processes: live Insert mode, Normal mode, same-line conflict, different-line merge, background buffer and immediate quit");
+}
+
+/* What each person sees while the other edits: cursor position and undo history. */
+static void editor_view_checks(void)
+{
+    put(shared, "top\nmiddle\n");
+    start_editor(0, tcp ? -1 : client(), 0); start_editor(1, tcp ? -1 : client(), 0);
+    expect_buffer(0, "top\nmiddle"); expect_buffer(1, "top\nmiddle");
+    /* Editor 0 types at the end of "middle" while editor 1 adds a line above it. A timer
+     * reports editor 0's buffer without leaving Insert mode. */
+    char probe0[400];
+    snprintf(probe0, sizeof(probe0), "%s/editor-0", root);
+    unlink(probe0);
+    keys(0, ":let g:probe_timer = timer_start(50, {-> writefile(getline(1,'$'), $VS_TEST_PROBE, 'b')}, "
+            "{'repeat': -1})\r2GA");
+    keys(1, "ggONEW\033");
+    await_file(shared, "NEW\ntop\nmiddle\n");
+    await_file(probe0, "NEW\ntop\nmiddle");
+    keys(0, "XYZ\033:call timer_stop(g:probe_timer)\r");
+    await_file(shared, "NEW\ntop\nmiddleXYZ\n");
+    expect_buffer(1, "NEW\ntop\nmiddleXYZ");
+    /* Undo in editor 1 cannot remove editor 0's text, but still undoes editor 1's own edits. */
+    keys(0, "ggA world\033");
+    await_file(shared, "NEW world\ntop\nmiddleXYZ\n");
+    expect_buffer(1, "NEW world\ntop\nmiddleXYZ");
+    keys(1, "u");
+    expect_buffer(1, "NEW world\ntop\nmiddleXYZ");
+    CHECK(contents(shared, "NEW world\ntop\nmiddleXYZ\n"));
+    keys(1, "GA!\033");
+    await_file(shared, "NEW world\ntop\nmiddleXYZ!\n");
+    keys(1, "u");
+    await_file(shared, "NEW world\ntop\nmiddleXYZ\n");
+    expect_buffer(0, "NEW world\ntop\nmiddleXYZ");
+    keys(0, ":qa!\r"); wait_editor(0);
+    keys(1, ":qa!\r"); wait_editor(1);
+    puts("PASS cursor stays on its line when a peer adds lines; undo never removes a peer's edit");
 }
 
 static int has_draft(const char *text)
@@ -517,30 +645,55 @@ static void delayed_ack_checks(void)
     expect(&server, EDIT, 1, "base one\n");
     keys(0, " two\033");
     expect_buffer(0, "base one two");
+    /* Acknowledging an older snapshot keeps the newer typing and sends it next. */
     send_message(&server, SAVED, 2, "base one\n");
     expect(&server, EDIT, 2, "base one two\n");
-    keys(0, "A mine\033");
-    expect_buffer(0, "base one two mine");
-    send_message(&server, STATE, 3, "from peer\n");
-    expect_buffer(0, "from peer");
-    CHECK(has_draft("base one two mine\n"));
-    send_message(&server, SAVED, 4, "base one two\n");
-    expect_buffer(0, "base one two");
+    /* A peer snapshot during an edit in flight waits for that edit's acknowledgement,
+     * which carries the server's merge of both. */
+    keys(0, "omine\033");
+    expect_buffer(0, "base one two\nmine");
+    send_message(&server, STATE, 3, "peer\nbase one\n");
+    send_message(&server, SAVED, 4, "peer\nbase one two\n");
+    expect_buffer(0, "peer\nbase one two\nmine");
+    expect(&server, EDIT, 4, "peer\nbase one two\nmine\n");
+    send_message(&server, SAVED, 5, "peer\nbase one two\nmine\n");
+    /* A peer change on another line appears without anything to send back. */
+    send_message(&server, STATE, 6, "peer\nbase one two\nmine\nend\n");
+    expect_buffer(0, "peer\nbase one two\nmine\nend");
     CHECK(wait_ready(server.fd, POLLIN, 200) == 0);
+    CHECK(!has_draft("peer\nbase one two\nmine\n"));
+    /* When both sides change the same line, the server's text wins and ours goes to a draft. */
+    keys(0, "ggA!\033");
+    expect(&server, EDIT, 6, "peer!\nbase one two\nmine\nend\n");
+    keys(0, "GA?\033");
+    expect_buffer(0, "peer!\nbase one two\nmine\nend?");
+    send_message(&server, SAVED, 7, "peer!\nbase one two\nmine\nEND\n");
+    expect_buffer(0, "peer!\nbase one two\nmine\nEND");
+    CHECK(has_draft("peer!\nbase one two\nmine\nend?\n"));
+    CHECK(wait_ready(server.fd, POLLIN, 200) == 0);
+    /* :write gives up waiting after 2.5 s but stays connected for the late acknowledgement. */
+    const char *state = ":call writefile([matchstr(luaeval('VimSync.status()'), 'saving\\|synced\\|Disconnected')], "
+                        "$VS_TEST_PROBE, 'b')\r";
+    keys(0, "A.\033:write\r");
+    expect(&server, EDIT, 7, "peer!\nbase one two\nmine\nEND.\n");
+    pause_ms(3000);
+    probe(0, state, "saving");
+    send_message(&server, SAVED, 8, "peer!\nbase one two\nmine\nEND.\n");
+    probe(0, state, "synced");
     keys(0, "A offline\033");
-    expect(&server, EDIT, 4, "base one two offline\n");
+    expect(&server, EDIT, 8, "peer!\nbase one two\nmine\nEND. offline\n");
     leave_client(&server);
     probe(0, ":call writefile([string(&modified) . ' ' . luaeval('VimSync.status()')[0:11]], $VS_TEST_PROBE, 'b')\r",
           "1 Disconnected");
-    expect_buffer(0, "base one two offline");
-    CHECK(has_draft("base one two offline\n"));
+    expect_buffer(0, "peer!\nbase one two\nmine\nEND. offline");
+    CHECK(has_draft("peer!\nbase one two\nmine\nEND. offline\n"));
     char path[512], cmd[600];
     snprintf(path, sizeof(path), "%s/offline-copy", root);
     snprintf(cmd, sizeof(cmd), ":write! %s\r", path);
     keys(0, cmd);
-    await_file(path, "base one two offline\n");
+    await_file(path, "peer!\nbase one two\nmine\nEND. offline\n");
     keys(0, ":qa!\r"); wait_editor(0);
-    puts("PASS delayed acknowledgement, displaced unsent draft, connection loss and offline recovery");
+    puts("PASS delayed acknowledgement, merged peer updates, same-line conflict draft, slow save, connection loss and offline recovery");
 }
 
 static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
@@ -551,15 +704,15 @@ static int remove_entry(const char *path, const struct stat *st, int type, struc
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 6 && realpath(argv[1], server_bin) && realpath(argv[2], plugin) && realpath(argv[3], test_plugin));
-    editor_bin = argv[4];
+    CHECK(argc == 5 && realpath(argv[1], server_bin) && realpath(argv[2], test_plugin));
+    editor_bin = argv[3];
     strcpy(launcher, server_bin);
     strcpy(strrchr(launcher, '/') + 1, "vimsync");
     unsigned bound;
     int listener = tcp_listen("127.0.0.1", "0", &bound);
     if (listener >= 0) { tcp = 1; close(listener); }
     else {
-        if ((errno != EPERM && errno != EACCES) || !strcmp(argv[5], "tcp")) {
+        if ((errno != EPERM && errno != EACCES) || !strcmp(argv[4], "tcp")) {
             perror("Cannot run loopback TCP tests");
             return 1;
         }
@@ -572,6 +725,7 @@ int main(int argc, char **argv)
     put(shared, "start\n"); put(other, "another file\n");
     CHECK(chmod(shared, 0640) == 0);
     unit_checks();
+    merge_checks();
     start_editor(0, -1, 1);
     probe(0, ":call writefile([string(exists(':VimSync')),luaeval('VimSync.status()')], $VS_TEST_PROBE, 'b')\r",
           "2\nDisconnected");
@@ -580,7 +734,7 @@ int main(int argc, char **argv)
     start_server(); server_checks(); stop_server();
     start_server();
     struct client restarted = join(shared, 1, "external\n"); leave_client(&restarted);
-    editor_checks(); stop_server();
+    editor_checks(); editor_view_checks(); stop_server();
     delayed_ack_checks();
     CHECK(nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     printf("All tests passed (%s, %s).\n", editor_bin, tcp ? "IPv4 TCP" : "connected Unix streams");

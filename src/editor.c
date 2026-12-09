@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Both editors expose their built-in functions through vim.call(). */
+/* Vim and Neovim both expose their built-in functions through vim.call(). */
 static void call(lua_State *L, const char *name, int nargs, int results)
 {
     int first = lua_gettop(L) - nargs + 1;
@@ -18,8 +18,11 @@ static void call(lua_State *L, const char *name, int nargs, int results)
     lua_call(L, nargs + 1, results);
 }
 
-#ifdef VIMSYNC_CLASSIC
-/* Vim represents editor Lists and Dicts as userdata. Neovim uses plain tables. */
+#ifdef VIMSYNC_NVIM
+/* Neovim converts plain Lua tables to editor Lists and Dicts itself. */
+static void vim_container(lua_State *L, const char *kind) { (void)L; (void)kind; }
+#else
+/* Vim represents Lists and Dicts as userdata. */
 static void vim_container(lua_State *L, const char *kind)
 {
     lua_getglobal(L, "vim");
@@ -40,12 +43,12 @@ static long number(lua_State *L)
 void editor_command(lua_State *L, const char *command)
 {
     lua_getglobal(L, "vim");
-#ifdef VIMSYNC_CLASSIC
-    lua_getfield(L, -1, "command");
-#else
+#ifdef VIMSYNC_NVIM
     lua_getfield(L, -1, "api");
     lua_remove(L, -2);
     lua_getfield(L, -1, "nvim_command");
+#else
+    lua_getfield(L, -1, "command");
 #endif
     lua_remove(L, -2);
     lua_pushstring(L, command);
@@ -173,44 +176,110 @@ void editor_detach(lua_State *L, int buf)
     set_number(L, buf, "&readonly", 1);
 }
 
-void editor_replace(lua_State *L, int buf, const char *after)
+struct span { const char *s; size_t n; };
+
+/* Splits text into lines without their endings, in a userdata block left on the Lua stack. */
+static struct span *split_rows(lua_State *L, const char *text, size_t *rows)
 {
-    /* One editor callback owns the entire replacement, including trimming old lines. */
-    lua_pushinteger(L, buf);
-    lua_pushinteger(L, 1);
-    lua_newtable(L);
-    const char *line = after;
-    int rows = 0;
+    size_t count = 0;
+    const char *line = text;
     do {
         const char *end = strchr(line, '\n');
-        size_t n = end ? (size_t)(end - line) : strlen(line);
-        if (n && line[n - 1] == '\r') --n;
-        lua_pushlstring(L, line, n);
-        lua_rawseti(L, -2, ++rows);
+        ++count;
         line = end ? end + 1 : "";
     } while (*line);
-#ifdef VIMSYNC_CLASSIC
+    struct span *row = lua_newuserdata(L, count * sizeof(*row));
+    line = text;
+    for (size_t i = 0; i < count; ++i) {
+        const char *end = strchr(line, '\n');
+        size_t n = end ? (size_t)(end - line) : strlen(line);
+        row[i] = (struct span){line, n && line[n - 1] == '\r' ? n - 1 : n};
+        line = end ? end + 1 : "";
+    }
+    *rows = count;
+    return row;
+}
+
+/* Compares line number lnum of the editor List at stack index list with a row. */
+static int same_line(lua_State *L, int list, size_t lnum, struct span row)
+{
+    lua_pushinteger(L, (lua_Integer)lnum);
+    lua_gettable(L, list);
+    size_t n;
+    const char *s = lua_tolstring(L, -1, &n);
+    int same = s && n == row.n && !memcmp(s, row.s, n);
+    lua_pop(L, 1);
+    return same;
+}
+
+static void push_rows(lua_State *L, const struct span *row, size_t from, size_t to)
+{
+    lua_newtable(L);
+    for (size_t i = from; i < to; ++i) {
+        lua_pushlstring(L, row[i].s, row[i].n);
+        lua_rawseti(L, -2, (int)(i - from + 1));
+    }
     vim_container(L, "list");
-#endif
-    call(L, "setbufline", 3, 1);
-    if (number(L)) luaL_error(L, "Could not replace the shared buffer");
+}
+
+void editor_replace(lua_State *L, int buf, const char *after)
+{
+    /* One editor callback owns the entire replacement. Only the lines that differ are
+     * touched, so the editor moves each cursor along with lines added or removed above it. */
+    size_t rows;
+    const struct span *row = split_rows(L, after, &rows);
     lua_pushinteger(L, buf);
-    lua_pushinteger(L, rows + 1);
-    call(L, "getbufline", 2, 1);
+    lua_pushinteger(L, 1);
+    lua_pushstring(L, "$");
+    call(L, "getbufline", 3, 1);
+    int list = lua_gettop(L);
+    lua_pushvalue(L, list);
     call(L, "len", 1, 1);
-    if (number(L)) {
+    size_t old = (size_t)number(L), same_start = 0, same_end = 0;
+    while (same_start < old && same_start < rows && same_line(L, list, same_start + 1, row[same_start]))
+        ++same_start;
+    while (same_end < old - same_start && same_end < rows - same_start &&
+           same_line(L, list, old - same_end, row[rows - 1 - same_end]))
+        ++same_end;
+    lua_pop(L, 1);
+    size_t removed = old - same_start - same_end, added = rows - same_start - same_end;
+    size_t both = removed < added ? removed : added;
+    /* A remote update is not this editor's change to undo: with 'undolevels' at -1 it is
+     * left out of the undo history, which the editor clears at that point. */
+    set_number(L, buf, "&undolevels", -1);
+    if (both) {
         lua_pushinteger(L, buf);
-        lua_pushinteger(L, rows + 1);
-        lua_pushstring(L, "$");
+        lua_pushinteger(L, (lua_Integer)same_start + 1);
+        push_rows(L, row, same_start, same_start + both);
+        call(L, "setbufline", 3, 1);
+        if (number(L)) luaL_error(L, "Could not replace the shared buffer");
+    }
+    if (added > both) {
+        lua_pushinteger(L, buf);
+        lua_pushinteger(L, (lua_Integer)(same_start + both));
+        push_rows(L, row, same_start + both, rows - same_end);
+        call(L, "appendbufline", 3, 1);
+        if (number(L)) luaL_error(L, "Could not add lines to the shared buffer");
+    }
+    if (removed > both) {
+        lua_pushinteger(L, buf);
+        lua_pushinteger(L, (lua_Integer)(same_start + both + 1));
+        lua_pushinteger(L, (lua_Integer)(same_start + removed));
         call(L, "deletebufline", 3, 1);
         if (number(L)) luaL_error(L, "Could not remove old lines");
     }
+    set_number(L, buf, "&undolevels", -123456); /* back to the global value */
+    lua_pop(L, 1);
     size_t n = strlen(after);
     set_number(L, buf, "&endofline", n && after[n - 1] == '\n');
-    lua_pushinteger(L, buf);
-    lua_pushstring(L, "&fileformat");
-    lua_pushstring(L, strstr(after, "\r\n") ? "dos" : "unix");
-    call(L, "setbufvar", 3, 0);
+    /* Text without any line ending says nothing about the format, so keep the buffer's. */
+    const char *nl = strchr(after, '\n');
+    if (nl) {
+        lua_pushinteger(L, buf);
+        lua_pushstring(L, "&fileformat");
+        lua_pushstring(L, nl > after && nl[-1] == '\r' ? "dos" : "unix");
+        call(L, "setbufvar", 3, 0);
+    }
     editor_modified(L, buf, 0);
 }
 
@@ -221,9 +290,7 @@ int editor_timer(lua_State *L, int ms, lua_CFunction callback)
     lua_newtable(L);
     lua_pushinteger(L, -1);
     lua_setfield(L, -2, "repeat");
-#ifdef VIMSYNC_CLASSIC
     vim_container(L, "dict");
-#endif
     call(L, "timer_start", 3, 1);
     return (int)number(L);
 }

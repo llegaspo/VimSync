@@ -96,7 +96,11 @@ static void read_peer(struct server *s, struct peer *p)
         struct frame f;
         int result = wire_next(&p->wire, &f);
         if (result == 0) return;
-        if (result < 0) { reject(p, "Invalid protocol frame"); return; }
+        if (result < 0) {
+            reject(p, errno == EPROTONOSUPPORT ? "VimSync client and server versions differ; build both from the same commit"
+                                               : "Invalid protocol frame");
+            return;
+        }
         handle(s, p, &f);
         free(f.body);
     }

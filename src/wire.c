@@ -54,7 +54,7 @@ void wire_free(struct wire *w)
 int wire_queue(struct wire *w, enum message type, uint32_t rev, const char *body)
 {
     size_t n = strlen(body);
-    unsigned char header[HEADER] = {'V', 'S', 1, (unsigned char)type};
+    unsigned char header[HEADER] = {'V', 'S', VS_PROTOCOL, (unsigned char)type};
     uint32_t len_net = htonl((uint32_t)n), rev_net = htonl(rev);
     if (n > VS_TEXT_MAX || bytes_size(&w->output) + n + HEADER > 4 * (VS_TEXT_MAX + HEADER)) {
         errno = ENOBUFS;
@@ -109,7 +109,8 @@ int wire_next(struct wire *w, struct frame *frame)
     memcpy(&n, p + 4, 4);
     memcpy(&rev, p + 8, 4);
     n = ntohl(n);
-    if (memcmp(p, "VS\1", 3) || p[3] < OPEN || p[3] > FAILURE || n > VS_TEXT_MAX ||
+    if (p[0] == 'V' && p[1] == 'S' && p[2] != VS_PROTOCOL) { errno = EPROTONOSUPPORT; return -1; }
+    if (p[0] != 'V' || p[1] != 'S' || p[3] < OPEN || p[3] > FAILURE || n > VS_TEXT_MAX ||
         (p[3] == OPEN && n > VS_PATH_MAX)) {
         errno = EPROTO;
         return -1;
