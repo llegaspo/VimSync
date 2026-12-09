@@ -561,30 +561,46 @@ static void delayed_ack_checks(void)
     expect(&server, EDIT, 1, "base one\n");
     keys(0, " two\033");
     expect_buffer(0, "base one two");
+    /* Acknowledging an older snapshot keeps the newer typing and sends it next. */
     send_message(&server, SAVED, 2, "base one\n");
     expect(&server, EDIT, 2, "base one two\n");
-    keys(0, "A mine\033");
-    expect_buffer(0, "base one two mine");
-    send_message(&server, STATE, 3, "from peer\n");
-    expect_buffer(0, "from peer");
-    CHECK(has_draft("base one two mine\n"));
-    send_message(&server, SAVED, 4, "base one two\n");
-    expect_buffer(0, "base one two");
+    /* A peer snapshot during an edit in flight waits for that edit's acknowledgement,
+     * which carries the server's merge of both. */
+    keys(0, "omine\033");
+    expect_buffer(0, "base one two\nmine");
+    send_message(&server, STATE, 3, "peer\nbase one\n");
+    send_message(&server, SAVED, 4, "peer\nbase one two\n");
+    expect_buffer(0, "peer\nbase one two\nmine");
+    expect(&server, EDIT, 4, "peer\nbase one two\nmine\n");
+    send_message(&server, SAVED, 5, "peer\nbase one two\nmine\n");
+    /* A peer change on another line appears without anything to send back. */
+    send_message(&server, STATE, 6, "peer\nbase one two\nmine\nend\n");
+    expect_buffer(0, "peer\nbase one two\nmine\nend");
+    CHECK(wait_ready(server.fd, POLLIN, 200) == 0);
+    CHECK(!has_draft("peer\nbase one two\nmine\n"));
+    /* When both sides change the same line, the server's text wins and ours goes to a draft. */
+    keys(0, "ggA!\033");
+    expect(&server, EDIT, 6, "peer!\nbase one two\nmine\nend\n");
+    keys(0, "GA?\033");
+    expect_buffer(0, "peer!\nbase one two\nmine\nend?");
+    send_message(&server, SAVED, 7, "peer!\nbase one two\nmine\nEND\n");
+    expect_buffer(0, "peer!\nbase one two\nmine\nEND");
+    CHECK(has_draft("peer!\nbase one two\nmine\nend?\n"));
     CHECK(wait_ready(server.fd, POLLIN, 200) == 0);
     keys(0, "A offline\033");
-    expect(&server, EDIT, 4, "base one two offline\n");
+    expect(&server, EDIT, 7, "peer!\nbase one two\nmine\nEND offline\n");
     leave_client(&server);
     probe(0, ":call writefile([string(&modified) . ' ' . luaeval('VimSync.status()')[0:11]], $VS_TEST_PROBE, 'b')\r",
           "1 Disconnected");
-    expect_buffer(0, "base one two offline");
-    CHECK(has_draft("base one two offline\n"));
+    expect_buffer(0, "peer!\nbase one two\nmine\nEND offline");
+    CHECK(has_draft("peer!\nbase one two\nmine\nEND offline\n"));
     char path[512], cmd[600];
     snprintf(path, sizeof(path), "%s/offline-copy", root);
     snprintf(cmd, sizeof(cmd), ":write! %s\r", path);
     keys(0, cmd);
-    await_file(path, "base one two offline\n");
+    await_file(path, "peer!\nbase one two\nmine\nEND offline\n");
     keys(0, ":qa!\r"); wait_editor(0);
-    puts("PASS delayed acknowledgement, displaced unsent draft, connection loss and offline recovery");
+    puts("PASS delayed acknowledgement, merged peer updates, same-line conflict draft, connection loss and offline recovery");
 }
 
 static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
