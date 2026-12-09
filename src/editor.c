@@ -208,10 +208,14 @@ void editor_replace(lua_State *L, int buf, const char *after)
     }
     size_t n = strlen(after);
     set_number(L, buf, "&endofline", n && after[n - 1] == '\n');
-    lua_pushinteger(L, buf);
-    lua_pushstring(L, "&fileformat");
-    lua_pushstring(L, strstr(after, "\r\n") ? "dos" : "unix");
-    call(L, "setbufvar", 3, 0);
+    /* Text without any line ending says nothing about the format, so keep the buffer's. */
+    const char *nl = strchr(after, '\n');
+    if (nl) {
+        lua_pushinteger(L, buf);
+        lua_pushstring(L, "&fileformat");
+        lua_pushstring(L, nl > after && nl[-1] == '\r' ? "dos" : "unix");
+        call(L, "setbufvar", 3, 0);
+    }
     editor_modified(L, buf, 0);
 }
 
