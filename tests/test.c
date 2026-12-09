@@ -671,20 +671,29 @@ static void delayed_ack_checks(void)
     expect_buffer(0, "peer!\nbase one two\nmine\nEND");
     CHECK(has_draft("peer!\nbase one two\nmine\nend?\n"));
     CHECK(wait_ready(server.fd, POLLIN, 200) == 0);
+    /* :write gives up waiting after 2.5 s but stays connected for the late acknowledgement. */
+    const char *state = ":call writefile([matchstr(luaeval('VimSync.status()'), 'saving\\|synced\\|Disconnected')], "
+                        "$VS_TEST_PROBE, 'b')\r";
+    keys(0, "A.\033:write\r");
+    expect(&server, EDIT, 7, "peer!\nbase one two\nmine\nEND.\n");
+    pause_ms(3000);
+    probe(0, state, "saving");
+    send_message(&server, SAVED, 8, "peer!\nbase one two\nmine\nEND.\n");
+    probe(0, state, "synced");
     keys(0, "A offline\033");
-    expect(&server, EDIT, 7, "peer!\nbase one two\nmine\nEND offline\n");
+    expect(&server, EDIT, 8, "peer!\nbase one two\nmine\nEND. offline\n");
     leave_client(&server);
     probe(0, ":call writefile([string(&modified) . ' ' . luaeval('VimSync.status()')[0:11]], $VS_TEST_PROBE, 'b')\r",
           "1 Disconnected");
-    expect_buffer(0, "peer!\nbase one two\nmine\nEND offline");
-    CHECK(has_draft("peer!\nbase one two\nmine\nEND offline\n"));
+    expect_buffer(0, "peer!\nbase one two\nmine\nEND. offline");
+    CHECK(has_draft("peer!\nbase one two\nmine\nEND. offline\n"));
     char path[512], cmd[600];
     snprintf(path, sizeof(path), "%s/offline-copy", root);
     snprintf(cmd, sizeof(cmd), ":write! %s\r", path);
     keys(0, cmd);
-    await_file(path, "peer!\nbase one two\nmine\nEND offline\n");
+    await_file(path, "peer!\nbase one two\nmine\nEND. offline\n");
     keys(0, ":qa!\r"); wait_editor(0);
-    puts("PASS delayed acknowledgement, merged peer updates, same-line conflict draft, connection loss and offline recovery");
+    puts("PASS delayed acknowledgement, merged peer updates, same-line conflict draft, slow save, connection loss and offline recovery");
 }
 
 static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)

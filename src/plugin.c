@@ -248,6 +248,8 @@ static int connect_editor(lua_State *L)
     return 1;
 }
 
+/* Waits up to 2.5 s for the server to acknowledge everything typed so far.
+ * Returns 0 when it has, 1 while still waiting, -1 after the session failed. */
 static int flush(lua_State *L)
 {
     int64_t until = now_ms() + 2500;
@@ -256,22 +258,28 @@ static int flush(lua_State *L)
         if (!session.dirty && !session.sent && !bytes_size(&session.wire.output)) return 0;
         if (drive(L, 50) < 0) return -1;
     } while (now_ms() < until);
-    failed(L, "Save acknowledgement timed out");
-    return -1;
+    return 1;
 }
 
 static int save(lua_State *L)
 {
     if (session.busy || session.fd < 0 || session.buf != luaL_checkinteger(L, 1))
         return luaL_error(L, "Disconnected buffer. Use :write! /path/to/draft");
-    if (flush(L) < 0) return luaL_error(L, "%s", status_note);
+    int rc = flush(L);
+    if (rc < 0) return luaL_error(L, "%s", status_note);
+    /* A slow server is not a lost one: keep syncing, and disconnect only on the 10 s timeout. */
+    if (rc > 0) return luaL_error(L, "The server has not confirmed the save yet; VimSync keeps syncing in the background");
     return 0;
 }
 
 static int disconnect_editor(lua_State *L)
 {
     if (session.fd < 0 || session.busy) return 0;
-    if (session.buf && flush(L) < 0) return 0;
+    if (session.buf) {
+        int rc = flush(L);
+        if (rc < 0) return 0;
+        if (rc > 0) { failed(L, "Save acknowledgement timed out"); return 0; }
+    }
     release(L);
     strcpy(status_note, "Disconnected");
     return 0;
