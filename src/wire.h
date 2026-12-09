@@ -9,6 +9,8 @@
 #define VS_PORT "4545"
 #define VS_CLIENTS 32
 #define VS_ERROR 256
+/* Version 2: an acknowledgement may carry a merged text instead of the text that was sent. */
+#define VS_PROTOCOL 2
 
 enum message { OPEN = 1, EDIT, STATE, SAVED, FAILURE };
 

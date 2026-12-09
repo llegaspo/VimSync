@@ -278,7 +278,7 @@ static void unit_checks(void)
     CHECK(text_valid("é\r\n", 4) && text_valid("", 0) && !text_valid("\xc0\x80", 2) &&
           !text_valid("\xed\xa0\x80", 3) && !text_valid("x\0y", 3) && !text_valid("a\nb\r\n", 5));
     struct wire w = {0};
-    const unsigned char raw[] = {'V','S',1,EDIT,0,0,0,3,0,0,0,7,'a','b','c'};
+    const unsigned char raw[] = {'V','S',VS_PROTOCOL,EDIT,0,0,0,3,0,0,0,7,'a','b','c'};
     struct frame f;
     for (size_t i = 0; i < sizeof(raw); ++i) {
         CHECK(bytes_add(&w.input, raw + i, 1) == 0);
@@ -289,10 +289,31 @@ static void unit_checks(void)
     CHECK(bytes_add(&w.input, raw, sizeof(raw)) == 0 && bytes_add(&w.input, raw, sizeof(raw)) == 0);
     CHECK(wire_next(&w, &f) == 1); free(f.body);
     CHECK(wire_next(&w, &f) == 1); free(f.body);
-    unsigned char large[] = {'V','S',1,EDIT,0xff,0xff,0xff,0xff,0,0,0,0};
+    unsigned char large[] = {'V','S',VS_PROTOCOL,EDIT,0xff,0xff,0xff,0xff,0,0,0,0};
     CHECK(bytes_add(&w.input, large, sizeof(large)) == 0 && wire_next(&w, &f) < 0);
     wire_free(&w);
+    const unsigned char old[] = {'V','S',1,EDIT,0,0,0,0,0,0,0,1};
+    CHECK(bytes_add(&w.input, old, sizeof(old)) == 0 && wire_next(&w, &f) < 0 && errno == EPROTONOSUPPORT);
+    wire_free(&w);
     puts("PASS protocol framing, size limits, endpoint parsing and UTF-8");
+}
+
+/* Counts conflict copies, and how many of them hold the given text. */
+static int conflict_copies(const char *history, const char *text, int *matching)
+{
+    DIR *dir = opendir(history);
+    CHECK(dir);
+    int count = 0;
+    *matching = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) if (!strncmp(entry->d_name, "conflict-", 9)) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", history, entry->d_name);
+        ++count;
+        *matching += contents(path, text);
+    }
+    closedir(dir);
+    return count;
 }
 
 static void server_checks(void)
@@ -309,15 +330,8 @@ static void server_checks(void)
     snprintf(history, sizeof(history), "%s/.vimsync-history/shared notes.txt", root);
     snprintf(path, sizeof(path), "%s/previous", history);
     CHECK(contents(path, "first writer\n"));
-    DIR *dir = opendir(history);
-    CHECK(dir);
-    int conflicts = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir))) if (!strncmp(entry->d_name, "conflict-", 9)) {
-        snprintf(path, sizeof(path), "%s/%s", history, entry->d_name);
-        CHECK(contents(path, "first writer\n")); ++conflicts;
-    }
-    closedir(dir); CHECK(conflicts == 1);
+    int matching;
+    CHECK(conflict_copies(history, "first writer\n", &matching) == 1 && matching == 1);
     struct client late = join(shared, 3, "second writer\n");
     send_message(&late, EDIT, 3, "second writer\n");
     expect(&late, SAVED, 3, "second writer\n");
@@ -335,8 +349,23 @@ static void server_checks(void)
     CHECK(stat(shared, &st) == 0 && (st.st_mode & 0777) == 0640);
     send_message(&late, EDIT, 6, "future"); expect(&late, FAILURE, 0, NULL);
     leave_client(&late);
+    /* Edits from the same base to different lines merge with no conflict copy. */
+    send_message(&a, EDIT, 5, "mañana!\r\nlast");
+    expect(&a, SAVED, 6, "mañana!\r\nlast"); expect(&b, STATE, 6, "mañana!\r\nlast");
+    send_message(&b, EDIT, 5, "mañana\r\nlast?");
+    expect(&a, STATE, 7, "mañana!\r\nlast?"); expect(&b, SAVED, 7, "mañana!\r\nlast?");
+    CHECK(contents(shared, "mañana!\r\nlast?"));
+    CHECK(conflict_copies(history, "", &matching) == 1);
+    /* Edits from the same base to the same line: the later one wins and a copy keeps the other. */
+    send_message(&a, EDIT, 6, "mañana!\r\nLAST");
+    expect(&a, SAVED, 8, "mañana!\r\nLAST"); expect(&b, STATE, 8, "mañana!\r\nLAST");
+    CHECK(conflict_copies(history, "mañana!\r\nlast?", &matching) == 2 && matching == 1);
+    /* An edit whose base already contains every change is acknowledged without a new revision. */
+    send_message(&b, EDIT, 7, "mañana!\r\nlast?");
+    expect(&b, SAVED, 8, "mañana!\r\nLAST");
+    CHECK(wait_ready(a.fd, POLLIN, 80) == 0);
     put(shared, "external\n");
-    send_message(&a, EDIT, 5, "accidental overwrite");
+    send_message(&a, EDIT, 8, "accidental overwrite");
     expect(&a, FAILURE, 0, NULL); expect(&b, FAILURE, 0, NULL);
     CHECK(contents(shared, "external\n"));
     leave_client(&a); leave_client(&b); leave_client(&isolated);
@@ -363,7 +392,7 @@ static void server_checks(void)
     expect(&empty, FAILURE, 0, NULL);
     CHECK(contents(path, "") && contents(blocked, "occupied"));
     leave_client(&empty);
-    puts("PASS concurrent writers, backups, late join, isolation, persistence and rejected files");
+    puts("PASS concurrent writers, line merges, backups, late join, isolation, persistence and rejected files");
 }
 
 static void start_editor(int index, int transport, int launcher_only)
@@ -496,24 +525,43 @@ static void editor_checks(void)
     expect_buffer(0, winner); expect_buffer(1, winner);
     leave_client(&observer);
 
-    char saved[64], final[64], quit[80], save_probe[400];
-    snprintf(saved, sizeof(saved), "%s saved", winner);
+    /* Queue edits to different lines against the same base: the server merges them. */
+    char disk[64], lines[64];
+    keys(1, "obottom\033");
+    snprintf(disk, sizeof(disk), "%s\r\nbottom", winner);
+    snprintf(lines, sizeof(lines), "%s\nbottom", winner);
+    await_file(shared, disk);
+    expect_buffer(0, lines);
+    CHECK(kill(server_pid, SIGSTOP) == 0);
+    CHECK(waitpid(server_pid, &status, WUNTRACED) == server_pid && WIFSTOPPED(status));
+    keys(0, "ggA top\033"); keys(1, "GA end\033");
+    probe(0, saving, "saving"); probe(1, saving, "saving");
+    CHECK(kill(server_pid, SIGCONT) == 0);
+    snprintf(disk, sizeof(disk), "%s top\r\nbottom end", winner);
+    snprintf(lines, sizeof(lines), "%s top\nbottom end", winner);
+    await_file(shared, disk);
+    expect_buffer(0, lines); expect_buffer(1, lines);
+
+    char saved[96], final[96], quit[96], save_probe[400];
+    snprintf(saved, sizeof(saved), "%s top saved\r\nbottom end", winner);
     snprintf(save_probe, sizeof(save_probe), "%s/editor-0", root);
     keys(0, "A saved\033:write | call writefile([string(&modified)], $VS_TEST_PROBE, 'b')\r");
     await_file(save_probe, "0");
     await_file(shared, saved);
-    expect_buffer(1, saved);
+    snprintf(lines, sizeof(lines), "%s top saved\nbottom end", winner);
+    expect_buffer(1, lines);
 
-    snprintf(final, sizeof(final), "%s saved final", winner);
+    snprintf(final, sizeof(final), "%s top saved final\r\nbottom end", winner);
     snprintf(quit, sizeof(quit), "%s on exit", final);
     keys(0, "A final\033:wq\r");
     /* :wq closes the shared tab and leaves the unrelated tab open. */
     await_file(shared, final);
-    expect_buffer(1, final);
+    snprintf(lines, sizeof(lines), "%s top saved final\nbottom end", winner);
+    expect_buffer(1, lines);
     keys(0, ":qa!\r"); wait_editor(0);
     keys(1, "A on exit\033:qa!\r"); wait_editor(1);
     CHECK(contents(shared, quit));
-    puts("PASS two editor processes: live Insert mode, Normal mode, concurrent replacements, background buffer and immediate quit");
+    puts("PASS two editor processes: live Insert mode, Normal mode, same-line conflict, different-line merge, background buffer and immediate quit");
 }
 
 static int has_draft(const char *text)
