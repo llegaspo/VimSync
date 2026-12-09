@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Both editors expose their built-in functions through vim.call(). */
 static void call(lua_State *L, const char *name, int nargs, int results)
 {
     int first = lua_gettop(L) - nargs + 1;
@@ -18,8 +17,7 @@ static void call(lua_State *L, const char *name, int nargs, int results)
     lua_call(L, nargs + 1, results);
 }
 
-#ifdef VIMSYNC_CLASSIC
-/* Vim represents editor Lists and Dicts as userdata. Neovim uses plain tables. */
+/* Vim represents Lists and Dicts as userdata. */
 static void vim_container(lua_State *L, const char *kind)
 {
     lua_getglobal(L, "vim");
@@ -28,7 +26,6 @@ static void vim_container(lua_State *L, const char *kind)
     lua_insert(L, -2);
     lua_call(L, 1, 1);
 }
-#endif
 
 static long number(lua_State *L)
 {
@@ -40,13 +37,7 @@ static long number(lua_State *L)
 void editor_command(lua_State *L, const char *command)
 {
     lua_getglobal(L, "vim");
-#ifdef VIMSYNC_CLASSIC
     lua_getfield(L, -1, "command");
-#else
-    lua_getfield(L, -1, "api");
-    lua_remove(L, -2);
-    lua_getfield(L, -1, "nvim_command");
-#endif
     lua_remove(L, -2);
     lua_pushstring(L, command);
     lua_call(L, 1, 0);
@@ -189,9 +180,7 @@ void editor_replace(lua_State *L, int buf, const char *after)
         lua_rawseti(L, -2, ++rows);
         line = end ? end + 1 : "";
     } while (*line);
-#ifdef VIMSYNC_CLASSIC
     vim_container(L, "list");
-#endif
     call(L, "setbufline", 3, 1);
     if (number(L)) luaL_error(L, "Could not replace the shared buffer");
     lua_pushinteger(L, buf);
@@ -221,9 +210,7 @@ int editor_timer(lua_State *L, int ms, lua_CFunction callback)
     lua_newtable(L);
     lua_pushinteger(L, -1);
     lua_setfield(L, -2, "repeat");
-#ifdef VIMSYNC_CLASSIC
     vim_container(L, "dict");
-#endif
     call(L, "timer_start", 3, 1);
     return (int)number(L);
 }

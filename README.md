@@ -1,10 +1,10 @@
 # VimSync
 
-VimSync is a networking course project inspired by editing a Google Doc with a classmate. Two people can open the same server file in Vim or Neovim, type in their own terminals, and see each other's changes while still in Insert mode. The server, editor plugin, launcher, and tests are written in C11.
+VimSync is a networking course project inspired by editing a Google Doc with a classmate. Two people can open the same server file in Vim, type in their own terminals, and see each other's changes while still in Insert mode. The server, editor plugin, launcher, and tests are written in C11.
 
 ## Run a two-person demo
 
-Build on Linux with a C compiler, GNU Make, pkg-config, Neovim, and LuaJIT development headers. On Debian-family systems the relevant packages are `build-essential`, `pkg-config`, `neovim`, and `libluajit-5.1-dev`. Use a UTF-8 editor encoding. The build also produces a classic Vim module when the corresponding Lua headers are available.
+Build on Linux with a C compiler, GNU Make, pkg-config, and Vim 9 with `+lua` and `+timers`. Check both features with `vim --version`. In Vim, run `:lua print(jit and jit.version or _VERSION)` and install the development headers for that Lua runtime. The default build uses Lua 5.4. If your Vim uses another runtime, use its pkg-config package name, for example `make VIM_LUA_PKG=lua5.3` or `make VIM_LUA_PKG=luajit`. Use a UTF-8 editor encoding. [Vim's Lua interface](https://vimhelp.org/if_lua.txt.html)
 
 In the project directory, run the following in the server terminal. It creates a fresh demo file and prints a client command containing its absolute path.
 
@@ -33,27 +33,20 @@ For two computers on a trusted LAN, bind to the server computer's LAN address an
 
 The default is loopback on TCP port 4545. For a different port, start the server with `-p 5050` and use an address such as `192.168.1.123:5050:/home/user/course-share/notes.txt`. IPv6 literals use brackets, for example `[::1]:/home/user/course-share/notes.txt`. Quote a shell argument containing spaces. The class protocol uses plaintext and grants connected participants access to eligible files under the shared directory. Choose a directory containing just the files for the group.
 
-## Editor commands and classic Vim
+## Editor commands
 
 | Command | Effect |
 | --- | --- |
-| `./build/vimsync` | Start Neovim with the plugin loaded. |
+| `./build/vimsync` | Start Vim with the plugin loaded. |
 | `:VimSync 127.0.0.1:/absolute/path` | Join a server document from inside the editor. |
 | `:VimSyncStatus` | Show the endpoint, last known server revision, save status, and latest local recovery path if one exists. |
 | `:w` | Send the latest buffer immediately and wait for the server's acknowledgement. |
 | `:VimSyncDisconnect` | Flush pending edits and detach. The buffer stays open for inspection or export. |
 
-For **Vim 9** with `+lua` and `+timers`, run `:lua print(_VERSION)` in Vim to identify its embedded Lua version. Install the matching development headers and select their pkg-config package when building. For a Vim that reports Lua 5.4, use the commands below. Substitute `lua5.1`, `lua5.3`, or `luajit` when that is the runtime your Vim uses. Debian's `vim-nox` is one Vim distribution with Lua support. [Vim's Lua interface](https://vimhelp.org/if_lua.txt.html) · [Debian vim-nox package](https://packages.debian.org/trixie/vim-nox)
-
-```sh
-make server vim VIM_LUA_PKG=lua5.4
-./build/vimsync --vim 192.168.1.123:/home/user/course-share/notes.txt
-```
-
-You can also load the compiled module in an existing editor and then use `:VimSync`. For Neovim, replace the example path below with your actual build path. For classic Vim, select the matching file under `build/vim/`.
+You can also load the compiled module in an existing Vim session and then use `:VimSync`. Replace the example path with the absolute path to the module matching your Vim's Lua runtime under `build/vim/`.
 
 ```vim
-:lua assert(package.loadlib('/absolute/path/to/VimSync/build/nvim/5.1/vimsync.so', 'luaopen_vimsync'))()
+:lua assert(package.loadlib('/absolute/path/to/VimSync/build/vim/5.4/vimsync.so', 'luaopen_vimsync'))()
 ```
 
 ## What happens when edits overlap?
@@ -90,18 +83,15 @@ The project supports existing UTF-8 text files up to 256 KiB, consistent LF or C
 ```sh
 make test
 make test-tcp
-make test-vim VIM_LUA_PKG=lua5.4
 ```
 
-`make test` launches real Neovim processes in pseudo-terminals, types into them, and checks peer buffers and server files. It also tests split and combined frames, simultaneous writers with the same base revision, recovery copies, a late join, separate documents, restart persistence, the 256 KiB limit, delayed acknowledgements, and disconnection with pending text.
+`make test` launches two Vim processes in pseudo-terminals and checks that changes appear while both editors stay in Insert mode. It also checks background buffers, saving and quitting, delayed acknowledgements, recovery copies, split and combined frames, simultaneous writers, late joins, separate documents, restart persistence, and the 256 KiB limit.
 
-The suite uses the production TCP listener and launcher where local binding is permitted. In a network-restricted environment, it reports its fallback and connects the same server and plugin logic through Unix stream pairs. `make test-tcp` requires real loopback TCP. `make test-vim` runs the suite with classic Vim and its matching module.
-
-The development run passed with two Neovim 0.12.6 processes over Unix stream pairs, using both GCC and Clang builds. The same scenarios passed with AddressSanitizer and UndefinedBehaviorSanitizer enabled. The environment blocked loopback TCP and had only the Neovim executable. The classic Vim module was compiled against Lua 5.4.
+The suite uses the production TCP listener and launcher where local binding is permitted. In a network-restricted environment, `make test` reports its fallback and connects the same server and plugin logic through Unix stream pairs. `make test-tcp` requires real loopback TCP. Set `VIM_LUA_PKG` on the test command if your Vim uses a Lua runtime other than 5.4.
 
 ## Implementation references
 
-- Vim's Lua interface exposes editor functions and timer callbacks. Neovim documents native shared-library loading and its bridge to the same buffer functions. VimSync registers C functions through this interface. [Vim Lua interface](https://vimhelp.org/if_lua.txt.html#lua-funcref) · [Neovim Lua engine](https://neovim.io/doc/user/lua/) · [Lua C API](https://www.lua.org/manual/5.1/manual.html#3)
+- Vim's Lua interface exposes editor functions and timer callbacks. VimSync uses it to register native C callbacks. [Vim Lua interface](https://vimhelp.org/if_lua.txt.html#lua-funcref) · [Lua C API](https://www.lua.org/manual/5.4/manual.html#4)
 - The editor timer runs when the input loop is available. This supports live updates in Insert and Normal mode while letting a busy editor coalesce changes. [Vim timer documentation](https://vimhelp.org/builtin.txt.html#timer_start%28%29)
 - TCP preserves byte order and leaves application message boundaries to the application. This motivates the length prefix and partial-read/write handling in `src/wire.c`. [RFC 9293, section 3.7](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.7)
 - The storage code stages a file in the same directory, flushes it, renames it over the target, and flushes the directory. These steps provide atomic replacement and persist the directory entry. [Linux rename manual](https://man7.org/linux/man-pages/man2/rename.2.html) · [Linux fsync manual](https://man7.org/linux/man-pages/man2/fsync.2.html)

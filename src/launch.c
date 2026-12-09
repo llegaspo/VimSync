@@ -8,17 +8,16 @@
 
 static void usage(FILE *out)
 {
-    fprintf(out, "Usage: vimsync [--nvim | --vim] [IP[:port]:/absolute/server/file]\n"
-                 "With no address, use :VimSync inside the editor. Default editor: nvim.\n");
+    fprintf(out, "Usage: vimsync [--vim] [IP[:port]:/absolute/server/file]\n"
+                 "Starts Vim 9 with VimSync loaded. With no address, use :VimSync in Vim.\n");
 }
 
 int main(int argc, char **argv)
 {
-    const char *editor = "nvim", *address = NULL;
+    const char *address = NULL;
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--vim")) editor = "vim";
-        else if (!strcmp(argv[i], "--nvim")) editor = "nvim";
-        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(stdout); return 0; }
+        if (!strcmp(argv[i], "--vim")) continue;
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(stdout); return 0; }
         else if (argv[i][0] == '-' || address) { usage(stderr); return 2; }
         else address = argv[i];
     }
@@ -29,15 +28,21 @@ int main(int argc, char **argv)
     if (n < 0 || (size_t)n >= sizeof(path) - 1) { perror("Locate VimSync build"); return 1; }
     path[n] = 0;
     char *slash = strrchr(path, '/');
-    if (!slash || (size_t)(slash - path) + strlen(editor) + 2 >= sizeof(path)) return 1;
-    strcpy(slash + 1, editor);
+    if (!slash || (size_t)(slash + 1 - path) + sizeof("vim") > sizeof(path)) return 1;
+    strcpy(slash + 1, "vim");
     if (setenv("VIMSYNC_MODULE_DIR", path, 1) < 0 ||
         (address && setenv("VIMSYNC_ADDRESS", address, 1) < 0)) { perror("VimSync environment"); return 1; }
-    /* Select a shared object built for the running editor's Lua ABI. All callbacks are C. */
-    char *args[] = {(char *)editor, "-c",
-        "lua assert(package.loadlib(os.getenv('VIMSYNC_MODULE_DIR')..'/'.._VERSION:sub(5)..'/vimsync.so','luaopen_vimsync'))()",
+    char *args[] = {"vim", "-c",
+        "if v:version < 900 || !has('lua') || !has('timers') | "
+        "echohl ErrorMsg | echomsg 'VimSync requires Vim 9 with +lua and +timers.' | echohl None | cquit | endif",
+        "-c",
+        "try | execute 'lua local abi = jit and \"luajit\" or _VERSION:sub(5); "
+        "local path = os.getenv(\"VIMSYNC_MODULE_DIR\") .. \"/\" .. abi .. \"/vimsync.so\"; "
+        "local load, err = package.loadlib(path, \"luaopen_vimsync\"); "
+        "if not load then error(\"Build VimSync with VIM_LUA_PKG matching Vim (\" .. abi .. \"): \" .. err, 0) end; "
+        "load()' | catch | echohl ErrorMsg | echomsg v:exception | echohl None | cquit | endtry",
         address ? "-c" : NULL, "lua VimSync.connect(os.getenv('VIMSYNC_ADDRESS'))", NULL};
-    execvp(editor, args);
-    perror(editor);
+    execvp(args[0], args);
+    perror("VimSync requires Vim 9 with +lua and +timers on PATH");
     return 1;
 }

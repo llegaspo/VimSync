@@ -17,8 +17,7 @@
 
 enum { FIXTURE_CLIENTS = 20, TIMEOUT = 6000 };
 static char root[] = "/tmp/vimsync-test-XXXXXX", shared[256], other[256], port[16];
-static char server_bin[PATH_MAX], launcher[PATH_MAX], plugin[PATH_MAX], test_plugin[PATH_MAX];
-static const char *editor_bin;
+static char server_bin[PATH_MAX], launcher[PATH_MAX], test_plugin[PATH_MAX];
 static int tcp, next_client, pairs[FIXTURE_CLIENTS][2], terminal_fd[2] = {-1, -1};
 static pid_t server_pid, editors[2];
 static char terminal_tail[2][2048];
@@ -349,22 +348,16 @@ static void start_editor(int index, int transport, int launcher_only)
             setenv("VIMSYNC_TEST_FD", number, 1);
         }
         setenv("TERM", "xterm", 1);
-        setenv("NVIM_NOTTYFAST", "1", 1);
         setenv("VIMINIT", "set nomore shortmess+=I noshowmode noruler laststatus=0 viminfofile=NONE", 1);
         setenv("TMPDIR", root, 1);
-        setenv("XDG_STATE_HOME", root, 1);
-        setenv("XDG_CACHE_HOME", root, 1);
-        setenv("XDG_DATA_HOME", root, 1);
-        setenv("XDG_CONFIG_HOME", root, 1);
-        setenv("VS_TEST_MODULE", tcp ? plugin : test_plugin, 1);
         setenv("VS_TEST_PROBE", probe, 1);
-        setenv("VS_TEST_ADDR", address, 1);
         if (launcher_only || tcp) {
-            execl(launcher, launcher, !strcmp(editor_bin, "vim") ? "--vim" : "--nvim",
-                  launcher_only ? NULL : address, (char *)NULL);
+            execl(launcher, launcher, launcher_only ? NULL : address, (char *)NULL);
             _exit(126);
         }
-        execlp(editor_bin, editor_bin, "-u", "NONE", "-i", "NONE", "-n",
+        setenv("VS_TEST_MODULE", test_plugin, 1);
+        setenv("VS_TEST_ADDR", address, 1);
+        execlp("vim", "vim", "-u", "NONE", "-i", "NONE", "-n",
                "--cmd", "set shortmess+=I noshowmode noruler laststatus=0 nomore background=dark",
                "-c", "lua assert(package.loadlib(os.getenv('VS_TEST_MODULE'),'luaopen_vimsync'))()",
                "-c", "execute 'VimSync ' . $VS_TEST_ADDR", (char *)NULL);
@@ -430,11 +423,15 @@ static void editor_checks(void)
     start_editor(0, tcp ? -1 : client(), 0); start_editor(1, tcp ? -1 : client(), 0);
     expect_buffer(0, "seed\nlast");
     expect_buffer(1, "seed\nlast");
+    keys(1, ":let g:probe_timer = timer_start(50, {-> writefile([mode()] + getline(1,'$'), "
+            "$VS_TEST_PROBE, 'b')}, {'repeat': -1})\ri");
     keys(0, "gg0iLIVE ");
     await_file(shared, "LIVE seed\r\nlast");
-    expect_buffer(1, "LIVE seed\nlast");
+    char insert_probe[400];
+    snprintf(insert_probe, sizeof(insert_probe), "%s/editor-1", root);
+    await_file(insert_probe, "i\nLIVE seed\nlast");
     keys(0, "\033");
-    keys(1, "Gdd");
+    keys(1, "\033:call timer_stop(g:probe_timer)\rGdd");
     await_file(shared, "LIVE seed");
     expect_buffer(0, "LIVE seed");
     keys(0, ":tabprevious\riunrelated\033");
@@ -459,8 +456,15 @@ static void editor_checks(void)
     expect_buffer(0, winner); expect_buffer(1, winner);
     leave_client(&observer);
 
-    char final[64], quit[80];
-    snprintf(final, sizeof(final), "%s final", winner);
+    char saved[64], final[64], quit[80], save_probe[400];
+    snprintf(saved, sizeof(saved), "%s saved", winner);
+    snprintf(save_probe, sizeof(save_probe), "%s/editor-0", root);
+    keys(0, "A saved\033:write | call writefile([string(&modified)], $VS_TEST_PROBE, 'b')\r");
+    await_file(save_probe, "0");
+    await_file(shared, saved);
+    expect_buffer(1, saved);
+
+    snprintf(final, sizeof(final), "%s saved final", winner);
     snprintf(quit, sizeof(quit), "%s on exit", final);
     keys(0, "A final\033:wq\r");
     /* :wq closes the shared tab and leaves the unrelated tab open. */
@@ -551,15 +555,14 @@ static int remove_entry(const char *path, const struct stat *st, int type, struc
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 6 && realpath(argv[1], server_bin) && realpath(argv[2], plugin) && realpath(argv[3], test_plugin));
-    editor_bin = argv[4];
+    CHECK(argc == 4 && realpath(argv[1], server_bin) && realpath(argv[2], test_plugin));
     strcpy(launcher, server_bin);
     strcpy(strrchr(launcher, '/') + 1, "vimsync");
     unsigned bound;
     int listener = tcp_listen("127.0.0.1", "0", &bound);
     if (listener >= 0) { tcp = 1; close(listener); }
     else {
-        if ((errno != EPERM && errno != EACCES) || !strcmp(argv[5], "tcp")) {
+        if ((errno != EPERM && errno != EACCES) || !strcmp(argv[3], "tcp")) {
             perror("Cannot run loopback TCP tests");
             return 1;
         }
@@ -583,6 +586,6 @@ int main(int argc, char **argv)
     editor_checks(); stop_server();
     delayed_ack_checks();
     CHECK(nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
-    printf("All tests passed (%s, %s).\n", editor_bin, tcp ? "IPv4 TCP" : "connected Unix streams");
+    printf("All tests passed (Vim, %s).\n", tcp ? "IPv4 TCP" : "connected Unix streams");
     return 0;
 }
