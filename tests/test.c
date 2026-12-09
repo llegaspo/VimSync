@@ -542,7 +542,7 @@ static void editor_checks(void)
     await_file(shared, disk);
     expect_buffer(0, lines); expect_buffer(1, lines);
 
-    char saved[96], final[96], quit[96], save_probe[400];
+    char saved[96], final[96], quit[128], save_probe[400];
     snprintf(saved, sizeof(saved), "%s top saved\r\nbottom end", winner);
     snprintf(save_probe, sizeof(save_probe), "%s/editor-0", root);
     keys(0, "A saved\033:write | call writefile([string(&modified)], $VS_TEST_PROBE, 'b')\r");
@@ -562,6 +562,42 @@ static void editor_checks(void)
     keys(1, "A on exit\033:qa!\r"); wait_editor(1);
     CHECK(contents(shared, quit));
     puts("PASS two editor processes: live Insert mode, Normal mode, same-line conflict, different-line merge, background buffer and immediate quit");
+}
+
+/* What each person sees while the other edits: cursor position and undo history. */
+static void editor_view_checks(void)
+{
+    put(shared, "top\nmiddle\n");
+    start_editor(0, tcp ? -1 : client(), 0); start_editor(1, tcp ? -1 : client(), 0);
+    expect_buffer(0, "top\nmiddle"); expect_buffer(1, "top\nmiddle");
+    /* Editor 0 types at the end of "middle" while editor 1 adds a line above it. A timer
+     * reports editor 0's buffer without leaving Insert mode. */
+    char probe0[400];
+    snprintf(probe0, sizeof(probe0), "%s/editor-0", root);
+    unlink(probe0);
+    keys(0, ":let g:probe_timer = timer_start(50, {-> writefile(getline(1,'$'), $VS_TEST_PROBE, 'b')}, "
+            "{'repeat': -1})\r2GA");
+    keys(1, "ggONEW\033");
+    await_file(shared, "NEW\ntop\nmiddle\n");
+    await_file(probe0, "NEW\ntop\nmiddle");
+    keys(0, "XYZ\033:call timer_stop(g:probe_timer)\r");
+    await_file(shared, "NEW\ntop\nmiddleXYZ\n");
+    expect_buffer(1, "NEW\ntop\nmiddleXYZ");
+    /* Undo in editor 1 cannot remove editor 0's text, but still undoes editor 1's own edits. */
+    keys(0, "ggA world\033");
+    await_file(shared, "NEW world\ntop\nmiddleXYZ\n");
+    expect_buffer(1, "NEW world\ntop\nmiddleXYZ");
+    keys(1, "u");
+    expect_buffer(1, "NEW world\ntop\nmiddleXYZ");
+    CHECK(contents(shared, "NEW world\ntop\nmiddleXYZ\n"));
+    keys(1, "GA!\033");
+    await_file(shared, "NEW world\ntop\nmiddleXYZ!\n");
+    keys(1, "u");
+    await_file(shared, "NEW world\ntop\nmiddleXYZ\n");
+    expect_buffer(0, "NEW world\ntop\nmiddleXYZ");
+    keys(0, ":qa!\r"); wait_editor(0);
+    keys(1, ":qa!\r"); wait_editor(1);
+    puts("PASS cursor stays on its line when a peer adds lines; undo never removes a peer's edit");
 }
 
 static int has_draft(const char *text)
@@ -689,7 +725,7 @@ int main(int argc, char **argv)
     start_server(); server_checks(); stop_server();
     start_server();
     struct client restarted = join(shared, 1, "external\n"); leave_client(&restarted);
-    editor_checks(); stop_server();
+    editor_checks(); editor_view_checks(); stop_server();
     delayed_ack_checks();
     CHECK(nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     printf("All tests passed (%s, %s).\n", editor_bin, tcp ? "IPv4 TCP" : "connected Unix streams");
