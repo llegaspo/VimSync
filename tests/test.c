@@ -1,3 +1,4 @@
+#include "merge.h"
 #include "server.h"
 
 #include <dirent.h>
@@ -233,6 +234,38 @@ static void check_rejected(const char *path)
     send_message(&c, OPEN, 0, path);
     expect(&c, FAILURE, 0, NULL);
     leave_client(&c);
+}
+
+static void merge_case(int line, const char *base, const char *ours, const char *theirs,
+                       int rc, const char *want)
+{
+    char *out = NULL;
+    int got = merge3(base, ours, theirs, &out);
+    if (got != rc || (want && (!out || strcmp(out, want)))) {
+        fprintf(stderr, "merge3 returned %d <%s>, expected %d <%s>\n", got, out ? out : "", rc, want ? want : "");
+        fail("line merge", line);
+    }
+    free(out);
+}
+
+static void merge_checks(void)
+{
+    /* Typing on neighbouring lines, as two people do in a live session. */
+    merge_case(__LINE__, "line one\nline two\n", "line oneaa\nline two\n", "line one\nline twobb\n",
+               0, "line oneaa\nline twobb\n");
+    merge_case(__LINE__, "top\nmiddle\n", "top\nmiddleXYZ\n", "NEW\ntop\nmiddle\n", 0, "NEW\ntop\nmiddleXYZ\n");
+    merge_case(__LINE__, "a\nb\nc\nd\n", "b\nc\nd\n", "a\nb\nc\n", 0, "b\nc\n");
+    merge_case(__LINE__, "a\nb\nc\n", "A\nb\nc!\n", "A\nb\nc\n", 0, "A\nb\nc!\n");
+    merge_case(__LINE__, "a\r\nb\r\n", "a!\r\nb\r\n", "a\r\nb?\r\n", 0, "a!\r\nb?\r\n");
+    merge_case(__LINE__, "a\nb", "a!\nb", "a\nb?", 0, "a!\nb?");
+    merge_case(__LINE__, "", "x\n", "", 0, "x\n");
+    /* Changes with no single right answer. */
+    merge_case(__LINE__, "x\n", "xa\n", "xb\n", 1, NULL);
+    merge_case(__LINE__, "a\n", "a\nb\n", "a\nc\n", 1, NULL);
+    merge_case(__LINE__, "a\nb\nc\n", "a\nc\n", "a\nB\nc\n", 1, NULL);
+    merge_case(__LINE__, "", "x\n", "y\n", 1, NULL);
+    merge_case(__LINE__, "a\nb", "a\r\nb", "a\nb\nc", 1, NULL);
+    puts("PASS line-based three-way merge");
 }
 
 static void unit_checks(void)
@@ -583,6 +616,7 @@ int main(int argc, char **argv)
     put(shared, "start\n"); put(other, "another file\n");
     CHECK(chmod(shared, 0640) == 0);
     unit_checks();
+    merge_checks();
     start_editor(0, -1, 1);
     probe(0, ":call writefile([string(exists(':VimSync')),luaeval('VimSync.status()')], $VS_TEST_PROBE, 'b')\r",
           "2\nDisconnected");

@@ -15,10 +15,10 @@ NVIM_MODULE = $(BUILD)/nvim/vimsync.so
 VIM_TEST_MODULE = $(BUILD)/test-vim-$(VIM_ABI).so
 NVIM_TEST_MODULE = $(BUILD)/test-nvim.so
 TEST_MODULE = $(if $(filter nvim,$(TEST_EDITOR)),$(NVIM_TEST_MODULE),$(VIM_TEST_MODULE))
-COMMON = src/wire.c
+COMMON = src/wire.c src/merge.c
 SERVER = src/server.c src/storage.c $(COMMON)
 PLUGIN = src/plugin.c src/editor.c $(COMMON)
-HEADERS = src/wire.h src/server.h src/storage.h
+HEADERS = src/wire.h src/merge.h src/server.h src/storage.h
 COMPILE = $(CC) $(CPPFLAGS) $(CFLAGS) $(WARN)
 VIM_LUA = $$($(PKG_CONFIG) --cflags $(VIM_LUA_PKG))
 NVIM_LUA = -DVIMSYNC_NVIM $$($(PKG_CONFIG) --cflags $(NVIM_LUA_PKG))
@@ -49,15 +49,15 @@ $(BUILD)/vimsync-server: src/main.c $(SERVER) $(HEADERS)
 	@mkdir -p $(@D)
 	$(COMPILE) $(LDFLAGS) -o $@ src/main.c $(SERVER) $(LDLIBS)
 
-$(BUILD)/vimsync: src/launch.c $(COMMON) src/wire.h
+$(BUILD)/vimsync: src/launch.c $(COMMON) src/wire.h src/merge.h
 	@mkdir -p $(@D)
 	$(COMPILE) $(LDFLAGS) -o $@ src/launch.c $(COMMON) $(LDLIBS)
 
-$(VIM_MODULE): $(PLUGIN) src/editor.h src/wire.h | check-vim-lua
+$(VIM_MODULE): $(PLUGIN) src/editor.h src/wire.h src/merge.h | check-vim-lua
 	@mkdir -p $(@D)
 	$(COMPILE) -fPIC -shared $(VIM_LUA) $(LDFLAGS) -o $@ $(PLUGIN) $$($(PKG_CONFIG) --libs $(VIM_LUA_PKG)) $(LDLIBS)
 
-$(NVIM_MODULE): $(PLUGIN) src/editor.h src/wire.h | check-nvim-lua
+$(NVIM_MODULE): $(PLUGIN) src/editor.h src/wire.h src/merge.h | check-nvim-lua
 	@mkdir -p $(@D)
 	$(COMPILE) -fPIC -shared $(NVIM_LUA) $(LDFLAGS) -o $@ $(PLUGIN) $$($(PKG_CONFIG) --libs $(NVIM_LUA_PKG)) $(LDLIBS)
 
@@ -66,11 +66,11 @@ $(BUILD)/test-suite: tests/test.c $(SERVER) $(HEADERS)
 	$(COMPILE) $(LDFLAGS) -o $@ tests/test.c $(SERVER) -lutil $(LDLIBS)
 
 # Test modules connect through a socket the test suite hands over when loopback TCP is blocked.
-$(VIM_TEST_MODULE): $(PLUGIN) tests/connected.c src/editor.h src/wire.h | check-vim-lua
+$(VIM_TEST_MODULE): $(PLUGIN) tests/connected.c src/editor.h src/wire.h src/merge.h | check-vim-lua
 	@mkdir -p $(@D)
 	$(COMPILE) -fPIC -shared $(VIM_LUA) $(LDFLAGS) -Wl,--wrap=tcp_connect,--wrap=tcp_finish_connect -o $@ $(PLUGIN) tests/connected.c $$($(PKG_CONFIG) --libs $(VIM_LUA_PKG)) $(LDLIBS)
 
-$(NVIM_TEST_MODULE): $(PLUGIN) tests/connected.c src/editor.h src/wire.h | check-nvim-lua
+$(NVIM_TEST_MODULE): $(PLUGIN) tests/connected.c src/editor.h src/wire.h src/merge.h | check-nvim-lua
 	@mkdir -p $(@D)
 	$(COMPILE) -fPIC -shared $(NVIM_LUA) $(LDFLAGS) -Wl,--wrap=tcp_connect,--wrap=tcp_finish_connect -o $@ $(PLUGIN) tests/connected.c $$($(PKG_CONFIG) --libs $(NVIM_LUA_PKG)) $(LDLIBS)
 
