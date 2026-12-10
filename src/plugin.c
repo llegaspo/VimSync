@@ -1,7 +1,7 @@
 /*
  * plugin.c - the editor side of VimSync.
  *
- * This file becomes vimsync.so, a Lua module that Vim or Neovim loads.
+ * This file becomes vimsync.so, a Lua module that Vim loads.
  * Loading it creates these commands:
  *
  *   :VimSync IP:/path     connect and open the shared file in a new tab
@@ -54,7 +54,6 @@
 #define TIMER_INTERVAL_MS 75
 #define CONNECT_TIMEOUT_MS 5000  /* time to connect and receive the file */
 #define SAVE_TIMEOUT_MS 10000    /* time the server has to answer an EDIT */
-#define FLUSH_TIMEOUT_MS 2500    /* how long ":w" waits for everything to be saved */
 
 /* One editor can only be connected to one document at a time, so all of
  * the connection's state lives in this single global struct. */
@@ -216,6 +215,20 @@ static int check_buffer_for_changes(lua_State *L, char *error)
     char *text = editor_read_buffer(L, session.buf, error);
     if (text == NULL) {
         return -1;
+    }
+
+    /* An empty file and a file holding one line break look the same in
+     * Vim: one empty line. We read that line as "\n" (or "\r\n"), because
+     * 'endofline' is usually on. If the buffer has just BECOME one empty
+     * line, the user emptied it, so we send "". (After "dd" or "ggdG",
+     * Vim's own :w would also write an empty file; after "S" or "cc" it
+     * would keep one line break. We can't tell those apart, so we always
+     * send "".) If the text already was "\n" before, nothing changed, so
+     * we keep it. */
+    bool is_line_break = strcmp(text, "\n") == 0 || strcmp(text, "\r\n") == 0;
+    if (is_line_break && strcmp(text, session.local_text) != 0 &&
+        editor_line_count(L, session.buf) == 1) {
+        text[0] = '\0';
     }
 
     if (strcmp(text, session.local_text) != 0) {
@@ -527,10 +540,13 @@ static int on_timer(lua_State *L)
     return 0;
 }
 
-/* Keep syncing (for up to 2.5 s) until the server has saved everything. */
+/* Keep syncing until the server has saved everything, but for at most
+ * SAVE_TIMEOUT_MS in total. (Vim is frozen while we wait, and Ctrl-C
+ * can't stop us, so the limit counts from the start, even if we have to
+ * send a second edit on the way.) */
 static int flush_pending_edits(lua_State *L)
 {
-    int64_t give_up_at = current_time_ms() + FLUSH_TIMEOUT_MS;
+    int64_t give_up_at = current_time_ms() + SAVE_TIMEOUT_MS;
     while (current_time_ms() < give_up_at) {
         /* Sync, waiting up to 50 ms for the server to answer. */
         if (sync_once(L, 50) < 0) {
@@ -544,7 +560,7 @@ static int flush_pending_edits(lua_State *L)
         }
     }
 
-    disconnect_with_error(L, "Save acknowledgement timed out");
+    disconnect_with_error(L, "Timed out waiting for the server to save");
     return -1;
 }
 

@@ -1,5 +1,5 @@
 /*
- * editor.h - small C functions that ask Vim or Neovim to do things
+ * editor.h - small C functions that ask Vim to do things
  * (open a tab, read the buffer, replace its lines, start a timer...).
  */
 #ifndef VIMSYNC_EDITOR_H
@@ -15,6 +15,7 @@ void editor_print(lua_State *L, const char *message);
 int editor_open_shared_tab(lua_State *L, const char *address);
 int editor_buffer_is_loaded(lua_State *L, int buf);
 char *editor_read_buffer(lua_State *L, int buf, char *error);
+long editor_line_count(lua_State *L, int buf);
 void editor_replace_buffer(lua_State *L, int buf, const char *text);
 void editor_set_modified(lua_State *L, int buf, int modified);
 void editor_detach_buffer(lua_State *L, int buf);

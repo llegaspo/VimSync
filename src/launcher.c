@@ -1,8 +1,8 @@
 /*
- * launcher.c - the "vimsync" program: starts Vim or Neovim with our
- * plugin already loaded (and connected, if you give it an address).
+ * launcher.c - the "vimsync" program: starts Vim with our plugin
+ * already loaded (and connected, if you give it an address).
  *
- *   vimsync [--nvim | --vim] [IP[:port]:/absolute/server/file]
+ *   vimsync [IP[:port]:/absolute/server/file]
  */
 #include <limits.h> /* PATH_MAX */
 #include <stdio.h>
@@ -15,21 +15,19 @@
 static void print_usage(FILE *out)
 {
     fprintf(out,
-            "Usage: vimsync [--nvim | --vim] [IP[:port]:/absolute/server/file]\n"
-            "With no address, use :VimSync inside the editor. Default editor: nvim.\n");
+            "Usage: vimsync [IP[:port]:/absolute/server/file]\n"
+            "Starts Vim. With no address, use :VimSync inside Vim.\n");
 }
 
 int main(int argc, char **argv)
 {
-    const char *editor = "nvim";
     const char *address = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "--vim") == 0) {
-            editor = "vim";
-        } else if (strcmp(arg, "--nvim") == 0) {
-            editor = "nvim";
+            /* Older versions could also start Neovim. "--vim" picked Vim,
+             * which is now the only choice, so we just accept it. */
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage(stdout);
             return 0;
@@ -48,8 +46,8 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    /* The plugin is built next to this program, in build/nvim/... or
-     * build/vim/... . /proc/self/exe is a link to our own executable, so
+    /* The plugin is built next to this program, in build/vim/... .
+     * /proc/self/exe is a link to our own executable, so
      * reading it tells us where the build folder is. */
     char module_dir[PATH_MAX];
     ssize_t length = readlink("/proc/self/exe", module_dir, sizeof(module_dir) - 1);
@@ -59,13 +57,13 @@ int main(int argc, char **argv)
     }
     module_dir[length] = '\0';
 
-    /* ".../build/vimsync"  ->  ".../build/nvim" (or ".../build/vim") */
+    /* ".../build/vimsync"  ->  ".../build/vim" */
     char *last_slash = strrchr(module_dir, '/');
     if (last_slash == NULL ||
-        (size_t)(last_slash - module_dir) + strlen(editor) + 2 >= sizeof(module_dir)) {
+        (size_t)(last_slash - module_dir) + strlen("vim") + 2 >= sizeof(module_dir)) {
         return 1;
     }
-    strcpy(last_slash + 1, editor);
+    strcpy(last_slash + 1, "vim");
 
     /* Pass the folder and the address in environment variables, so we
      * don't have to worry about quoting them inside the -c commands. */
@@ -75,7 +73,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* The plugin has to match the editor's Lua version. Inside the editor,
+    /* The plugin has to match Vim's Lua version. Inside Vim,
      * _VERSION is e.g. "Lua 5.1", and _VERSION:sub(5) is "5.1", so this
      * loads <module_dir>/5.1/vimsync.so. */
     char *load_plugin =
@@ -84,7 +82,7 @@ int main(int argc, char **argv)
 
     char *args[6];
     int count = 0;
-    args[count++] = (char *)editor;
+    args[count++] = "vim";
     args[count++] = "-c";
     args[count++] = load_plugin;
     if (address != NULL) {
@@ -93,8 +91,8 @@ int main(int argc, char **argv)
     }
     args[count] = NULL;
 
-    /* Replace this program with the editor. execvp() only returns on failure. */
-    execvp(editor, args);
-    perror(editor);
+    /* Replace this program with Vim. execvp() only returns on failure. */
+    execvp("vim", args);
+    perror("vim");
     return 1;
 }

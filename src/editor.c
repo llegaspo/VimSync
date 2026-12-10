@@ -1,9 +1,9 @@
 /*
- * editor.c - asking Vim or Neovim to do things (open a tab, read the
- * buffer, change its lines, start a timer, ...).
+ * editor.c - asking Vim to do things (open a tab, read the buffer,
+ * change its lines, start a timer, ...).
  *
- * Our plugin is a Lua module, and the editor only lets Lua code in. Both
- * editors give Lua the function vim.call(), which runs any Vim function:
+ * Our plugin is a Lua module, and Vim only lets Lua code in. Vim gives
+ * Lua the function vim.call(), which runs any Vim function:
  *
  *     vim.call("getbufvar", 3, "changedtick")    -- like :echo getbufvar(3, "changedtick")
  *
@@ -20,9 +20,6 @@
  * Only the first section of this file uses the Lua stack directly. After
  * that it's plain C, except for two marked spots (reading the lines of a
  * list, and starting a timer).
- *
- * Neovim and classic Vim differ in two small ways. Those spots are marked
- * with VIMSYNC_CLASSIC, which the Makefile defines for the classic Vim build.
  */
 #include "editor.h"
 
@@ -42,21 +39,15 @@
  * The "stack:" comments show what is on the stack after each line.
  * ------------------------------------------------------------------------ */
 
-/* Classic Vim doesn't turn a Lua table into a Vim List or Dict by itself,
- * so swap the table on top of the stack for vim.list(table) or
- * vim.dict(table). Neovim converts tables by itself. */
+/* Vim doesn't turn a Lua table into a Vim List or Dict by itself, so swap
+ * the table on top of the stack for vim.list(table) or vim.dict(table). */
 static void convert_table(lua_State *L, const char *kind)
 {
-#ifdef VIMSYNC_CLASSIC
     lua_getglobal(L, "vim");     /* stack: table, vim */
     lua_getfield(L, -1, kind);   /* stack: table, vim, vim.list */
     lua_remove(L, -2);           /* stack: table, vim.list */
     lua_insert(L, -2);           /* stack: vim.list, table */
     lua_call(L, 1, 1);           /* stack: the converted table */
-#else
-    (void)L;
-    (void)kind;
-#endif
 }
 
 /* Push `text` as a list of its lines: "one\ntwo\n" becomes ["one", "two"].
@@ -181,15 +172,9 @@ static long list_length(lua_State *L, int index)
 /* Run an Ex command, like typing ":<command>". */
 void editor_run_command(lua_State *L, const char *command)
 {
-    lua_getglobal(L, "vim");
-#ifdef VIMSYNC_CLASSIC
+    lua_getglobal(L, "vim");              /* stack: vim */
     lua_getfield(L, -1, "command");       /* stack: vim, vim.command */
-#else
-    lua_getfield(L, -1, "api");           /* stack: vim, vim.api */
-    lua_remove(L, -2);                    /* stack: vim.api */
-    lua_getfield(L, -1, "nvim_command");  /* stack: vim.api, nvim_command */
-#endif
-    lua_remove(L, -2);                    /* stack: the command function */
+    lua_remove(L, -2);                    /* stack: vim.command */
     lua_pushstring(L, command);
     lua_call(L, 1, 0);                    /* stack: (empty again) */
 }
@@ -292,6 +277,17 @@ int editor_open_shared_tab(lua_State *L, const char *address)
              "autocmd VimSyncEvents BufUnload <buffer=%d> lua VimSync.detach(%d)", buf, buf);
     editor_run_command(L, command);
     return buf;
+}
+
+/* How many lines the buffer has. An empty buffer still has one line.
+ * (getbufline() works in every Vim we support; getbufinfo()'s
+ * "linecount" only exists since Vim 8.2.) */
+long editor_line_count(lua_State *L, int buf)
+{
+    char expression[64];
+    snprintf(expression, sizeof(expression), "len(getbufline(%d, 1, '$'))", buf);
+    call_vim(L, "eval", "s", expression);
+    return pop_number(L);
 }
 
 int editor_buffer_is_loaded(lua_State *L, int buf)
@@ -408,14 +404,20 @@ void editor_replace_buffer(lua_State *L, int buf, const char *text)
     }
 
     /* Match 'endofline' and 'fileformat' to the new text, so reading the
-     * buffer back gives exactly the same bytes. */
+     * buffer back gives exactly the same bytes.
+     * An empty text has no line breaks to copy, so we keep the buffer's
+     * own settings: whoever types next still gets the line breaks the
+     * file had before. (Reading that one empty line back gives "\n", and
+     * check_buffer_for_changes() in plugin.c turns it back into "".) */
     size_t length = strlen(text);
-    bool ends_with_newline = length > 0 && text[length - 1] == '\n';
-    set_buffer_number(L, buf, "&endofline", ends_with_newline);
-    if (strstr(text, "\r\n") != NULL) {
-        set_buffer_string(L, buf, "&fileformat", "dos");
-    } else {
-        set_buffer_string(L, buf, "&fileformat", "unix");
+    if (length > 0) {
+        bool ends_with_newline = text[length - 1] == '\n';
+        set_buffer_number(L, buf, "&endofline", ends_with_newline);
+        if (strstr(text, "\r\n") != NULL) {
+            set_buffer_string(L, buf, "&fileformat", "dos");
+        } else {
+            set_buffer_string(L, buf, "&fileformat", "unix");
+        }
     }
     editor_set_modified(L, buf, 0);
 }

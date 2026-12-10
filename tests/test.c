@@ -3,10 +3,12 @@
  *
  * It tests the real programs, not just single functions:
  *   1. small unit checks (message framing, address parsing, UTF-8)
- *   2. the launcher starts an editor with our commands available
+ *   2. the launcher starts Vim with our commands available
  *   3. fake clients talk to a real server (conflicts, backups, bad paths...)
- *   4. two real editors type into each other through the server
- *   5. we pretend to be the server to test tricky timing in the plugin
+ *   4. two real Vims type into each other through the server
+ *   5. emptying the file in Vim, then restarting the server
+ *   6. we pretend to be the server to test tricky timing in the plugin
+ *      (late SAVED, slow :w, lost connection, the 10 s limit of :w)
  *
  * The editors run in pseudo-terminals (forkpty), so we can "type" into
  * them by writing keys to the terminal. To look inside an editor, we
@@ -14,9 +16,9 @@
  * then read that file.
  *
  * Usage (the Makefile runs this for you):
- *   test-suite SERVER PLUGIN TEST_PLUGIN EDITOR tcp|auto
- * With "auto", machines that block loopback TCP use Unix socket pairs
- * instead (see tests/connected.c).
+ *   test-suite build/vimsync-server
+ * The launcher (build/vimsync) and the plugin (build/vim/...) must be
+ * built next to the server. Everything talks over TCP on 127.0.0.1.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -35,9 +37,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "server.h"
+#include "network.h"
+#include "protocol.h"
 
-#define SOCKET_PAIRS 20 /* how many connections the socket-pair server accepts */
 #define TIMEOUT_MS 6000 /* how long we wait for anything before failing */
 
 /* Test files */
@@ -49,14 +51,6 @@ static char port[16];                            /* the server's port */
 /* Programs under test */
 static char server_program[PATH_MAX];
 static char launcher_program[PATH_MAX];
-static char plugin_path[PATH_MAX];      /* the real plugin */
-static char test_plugin_path[PATH_MAX]; /* the plugin built with tests/connected.c */
-static const char *editor_program;      /* "nvim" or "vim" */
-
-/* true: use real TCP. false: use Unix socket pairs made before the server starts. */
-static int use_tcp;
-static int pairs[SOCKET_PAIRS][2];
-static int next_pair;
 
 /* Running child processes */
 static pid_t server_pid;
@@ -196,94 +190,43 @@ static int wait_for_fd(int fd, short events, int timeout_ms)
 
 static void start_server(void)
 {
-    next_pair = 0;
     int output[2];
     CHECK(pipe(output) == 0);
-
-    if (!use_tcp) {
-        for (int i = 0; i < SOCKET_PAIRS; i++) {
-            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pairs[i]) == 0);
-        }
-    }
 
     server_pid = fork();
     CHECK(server_pid >= 0);
     if (server_pid == 0) {
-        /* Child process: become the server. */
+        /* Child process: run the real server on a free port ("-p 0"). Its
+         * first line of output tells us which port it got. */
         close(output[0]);
-        if (use_tcp) {
-            /* Run the real program on a free port ("-p 0"). Its first line
-             * of output tells us which port it got. */
-            dup2(output[1], STDOUT_FILENO);
-            close(output[1]);
-            execl(server_program, server_program, "-p", "0", root, (char *)NULL);
-            _exit(126);
-        }
-        /* No TCP: run the same server code, but give it one end of each
-         * socket pair as if those clients had just connected. */
+        dup2(output[1], STDOUT_FILENO);
         close(output[1]);
-        int dir = open(root, O_DIRECTORY | O_RDONLY);
-        if (dir < 0) {
-            _exit(2);
-        }
-        struct server server;
-        server_init(&server, dir, root, -1);
-        for (int i = 0; i < SOCKET_PAIRS; i++) {
-            close(pairs[i][1]);
-            if (server_add_client(&server, pairs[i][0]) < 0) {
-                _exit(3);
-            }
-        }
-        while (true) {
-            if (server_poll_once(&server, -1) < 0) {
-                _exit(4);
-            }
-        }
+        execl(server_program, server_program, "-p", "0", root, (char *)NULL);
+        _exit(126);
     }
 
-    /* Parent process: the tests. */
+    /* Parent process: read the port. */
     close(output[1]);
-    if (use_tcp) {
-        CHECK(wait_for_fd(output[0], POLLIN, TIMEOUT_MS) > 0);
-        FILE *server_output = fdopen(output[0], "r");
-        char line[512];
-        unsigned bound_port;
-        CHECK(server_output != NULL && fgets(line, sizeof(line), server_output) != NULL);
-        CHECK(sscanf(line, "VimSync listening on 127.0.0.1 port %u", &bound_port) == 1);
-        snprintf(port, sizeof(port), "%u", bound_port);
-        fclose(server_output);
-    } else {
-        close(output[0]);
-        strcpy(port, DEFAULT_PORT);
-        for (int i = 0; i < SOCKET_PAIRS; i++) {
-            close(pairs[i][0]);
-            CHECK(fcntl(pairs[i][1], F_SETFD, FD_CLOEXEC) == 0);
-        }
-    }
+    CHECK(wait_for_fd(output[0], POLLIN, TIMEOUT_MS) > 0);
+    FILE *server_output = fdopen(output[0], "r");
+    char line[512];
+    unsigned bound_port;
+    CHECK(server_output != NULL && fgets(line, sizeof(line), server_output) != NULL);
+    CHECK(sscanf(line, "VimSync listening on 127.0.0.1 port %u", &bound_port) == 1);
+    snprintf(port, sizeof(port), "%u", bound_port);
+    fclose(server_output);
 }
 
 static void stop_server(void)
 {
     CHECK(kill(server_pid, SIGTERM) == 0 && waitpid(server_pid, NULL, 0) == server_pid);
     server_pid = 0;
-    if (!use_tcp) {
-        for (int i = next_pair; i < SOCKET_PAIRS; i++) {
-            close(pairs[i][1]);
-        }
-    }
 }
 
-/* A new connection to the server (TCP, or the next unused socket pair). */
+/* A new TCP connection to the server. */
 static int new_client_socket(void)
 {
-    int fd;
-    if (use_tcp) {
-        fd = connect_to_server("127.0.0.1", port);
-    } else {
-        CHECK(next_pair < SOCKET_PAIRS);
-        fd = pairs[next_pair][1];
-        next_pair++;
-    }
+    int fd = connect_to_server("127.0.0.1", port);
     CHECK(fd >= 0 && set_nonblocking(fd) == 0);
     return fd;
 }
@@ -538,11 +481,12 @@ static void test_server(void)
  * ------------------------------------------------------------------------ */
 
 /*
- * Start editor number `index` (0 or 1) in a pseudo-terminal.
- *   transport      - a socket-pair fd for the test plugin, or -1 for TCP
- *   launcher_only  - start through ./build/vimsync without connecting
+ * Start Vim number `index` (0 or 1) in a pseudo-terminal, through the
+ * launcher (build/vimsync), the same way a user would.
+ *   connect - 1: give the launcher the shared file's address
+ *             0: just start Vim with the plugin loaded
  */
-static void start_editor(int index, int transport, int launcher_only)
+static void start_editor(int index, int connect)
 {
     char address[400];
     char probe_path[512];
@@ -554,44 +498,23 @@ static void start_editor(int index, int transport, int launcher_only)
     CHECK(pid >= 0);
 
     if (pid == 0) {
-        /* Child process: set up the environment and become the editor. */
-        if (transport >= 0) {
-            char number[24];
-            snprintf(number, sizeof(number), "%d", transport);
-            fcntl(transport, F_SETFD, 0); /* keep it open across exec */
-            setenv("VIMSYNC_TEST_FD", number, 1);
-        }
+        /* Child process: set up the environment and become Vim. */
         setenv("TERM", "xterm", 1);
-        setenv("NVIM_NOTTYFAST", "1", 1);
+        /* VIMINIT replaces the user's vimrc, so their settings can't
+         * change what we test. */
         setenv("VIMINIT", "set nomore shortmess+=I noshowmode noruler laststatus=0 viminfofile=NONE", 1);
-        /* Keep drafts and editor state inside the test folder. */
+        /* Keep drafts (TMPDIR) and Vim's own files (HOME, so ~/.vim isn't
+         * the user's) inside the test folder. */
         setenv("TMPDIR", root, 1);
-        setenv("XDG_STATE_HOME", root, 1);
-        setenv("XDG_CACHE_HOME", root, 1);
-        setenv("XDG_DATA_HOME", root, 1);
-        setenv("XDG_CONFIG_HOME", root, 1);
-        setenv("VS_TEST_MODULE", use_tcp ? plugin_path : test_plugin_path, 1);
+        setenv("HOME", root, 1);
         setenv("VS_TEST_PROBE", probe_path, 1);
-        setenv("VS_TEST_ADDR", address, 1);
 
-        if (launcher_only || use_tcp) {
-            const char *editor_flag = strcmp(editor_program, "vim") == 0 ? "--vim" : "--nvim";
-            execl(launcher_program, launcher_program, editor_flag,
-                  launcher_only ? NULL : address, (char *)NULL);
-            _exit(126);
-        }
-        execlp(editor_program, editor_program, "-u", "NONE", "-i", "NONE", "-n",
-               "--cmd", "set shortmess+=I noshowmode noruler laststatus=0 nomore background=dark",
-               "-c", "lua assert(package.loadlib(os.getenv('VS_TEST_MODULE'),'luaopen_vimsync'))()",
-               "-c", "execute 'VimSync ' . $VS_TEST_ADDR", (char *)NULL);
+        execl(launcher_program, launcher_program, connect ? address : NULL, (char *)NULL);
         _exit(126);
     }
 
     editor_pids[index] = pid;
     terminal_output[index][0] = '\0';
-    if (transport >= 0) {
-        close(transport);
-    }
     CHECK(set_nonblocking(terminal_fd[index]) == 0);
     CHECK(fcntl(terminal_fd[index], F_SETFD, FD_CLOEXEC) == 0);
 }
@@ -657,15 +580,6 @@ static void wait_for_editor_exit(int index)
     terminal_fd[index] = -1;
 }
 
-/* A connection for an editor: -1 means "use TCP", otherwise a socket pair. */
-static int editor_transport(void)
-{
-    if (use_tcp) {
-        return -1;
-    }
-    return new_client_socket();
-}
-
 /* ------------------------------------------------------------------------
  * Test 4: two editors editing the same file
  * ------------------------------------------------------------------------ */
@@ -673,8 +587,8 @@ static int editor_transport(void)
 static void test_two_editors(void)
 {
     write_file(shared, "seed\r\nlast");
-    start_editor(0, editor_transport(), 0);
-    start_editor(1, editor_transport(), 0);
+    start_editor(0, 1);
+    start_editor(1, 1);
     expect_buffer(0, "seed\nlast");
     expect_buffer(1, "seed\nlast");
 
@@ -752,7 +666,78 @@ static void test_two_editors(void)
 }
 
 /* ------------------------------------------------------------------------
- * Test 5: we play the server, to control exactly when messages arrive
+ * Test 5: emptying the file
+ * ------------------------------------------------------------------------ */
+
+/* Deleting every line (ggdG) must leave an EMPTY file, like Vim's own :w
+ * after deleting every line, and it must still be empty after the server
+ * restarts. Needs a running server; leaves a (restarted) one running. */
+static void test_empty_file(void)
+{
+    const char *synced_probe =
+        ":call writefile([matchstr(luaeval('VimSync.status()'), 'synced')], $VS_TEST_PROBE, 'b')\r";
+
+    /* Editor 0 deletes every line; editor 1 sees an empty buffer. */
+    write_file(shared, "delete me\n");
+    start_editor(0, 1);
+    start_editor(1, 1);
+    expect_buffer(0, "delete me");
+    expect_buffer(1, "delete me");
+    type_keys(0, "ggdG");
+    wait_for_file(shared, "");
+    expect_buffer(1, "");
+
+    /* Whoever types next still gets the line break at the end of the
+     * line, like in any other Vim file. */
+    type_keys(1, "iworld\033");
+    wait_for_file(shared, "world\n");
+    expect_buffer(0, "world");
+
+    /* ":wq" right after deleting everything saves an empty file. */
+    type_keys(0, "ggdG:wq\r");
+    wait_for_file(shared, "");
+    expect_buffer(1, "");
+    type_keys(0, ":qa!\r");
+    type_keys(1, ":qa!\r");
+    wait_for_editor_exit(0);
+    wait_for_editor_exit(1);
+
+    /* The empty file is still empty after a server restart. */
+    stop_server();
+    start_server();
+    struct test_client rejoined = join_document(shared, 1, "");
+    close_client(&rejoined);
+
+    /* Two cases that look like "deleted everything" but aren't. First: a
+     * file without a final line break ("x"). "S" empties the line, then
+     * "o" makes two empty lines. That is a file holding one line break,
+     * and it must be sent. */
+    write_file(shared, "x");
+    start_editor(0, 1);
+    expect_buffer(0, "x");
+    type_keys(0, "S\033");
+    wait_for_file(shared, "");
+    type_keys(0, "o\033");
+    wait_for_file(shared, "\n");
+
+    /* Second: just opening a file that holds one line break must not
+     * change it (nobody hears about an edit). */
+    struct test_client observer = join_document(shared, 3, "\n");
+    start_editor(1, 1);
+    wait_for_probe(1, synced_probe, "synced");
+    CHECK(wait_for_fd(observer.fd, POLLIN, 300) == 0);
+    CHECK(file_equals(shared, "\n"));
+    close_client(&observer);
+    type_keys(0, ":qa!\r");
+    type_keys(1, ":qa!\r");
+    wait_for_editor_exit(0);
+    wait_for_editor_exit(1);
+
+    puts("PASS emptying the file in Vim, typing after it, rejoining after a server restart, and one-line-break files");
+}
+
+/* ------------------------------------------------------------------------
+ * Test 6: we play the server, to control exactly when messages arrive
  * ------------------------------------------------------------------------ */
 
 /* Is there a vimsync-draft-* file in the test folder holding `text`? */
@@ -776,32 +761,30 @@ static int draft_exists(const char *text)
     return found;
 }
 
-static void test_delayed_acknowledgement(void)
+/* Start editor 0 with US as its "server", and send it `text` as the
+ * file (revision 1). Returns our end of the connection. */
+static struct test_client start_editor_with_fake_server(const char *text, const char *lines)
 {
-    /* Start an editor whose "server" is us. */
-    int fd;
-    if (use_tcp) {
-        unsigned bound_port;
-        int listen_fd = listen_for_clients("127.0.0.1", "0", &bound_port);
-        CHECK(listen_fd >= 0);
-        snprintf(port, sizeof(port), "%u", bound_port);
-        start_editor(0, -1, 0);
-        CHECK(wait_for_fd(listen_fd, POLLIN, TIMEOUT_MS) > 0);
-        fd = accept(listen_fd, NULL, NULL);
-        close(listen_fd);
-    } else {
-        int sockets[2];
-        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-        CHECK(fcntl(sockets[0], F_SETFD, FD_CLOEXEC) == 0);
-        start_editor(0, sockets[1], 0);
-        fd = sockets[0];
-    }
+    unsigned bound_port;
+    int listen_fd = listen_for_clients("127.0.0.1", "0", &bound_port);
+    CHECK(listen_fd >= 0);
+    snprintf(port, sizeof(port), "%u", bound_port);
+    start_editor(0, 1);
+    CHECK(wait_for_fd(listen_fd, POLLIN, TIMEOUT_MS) > 0);
+    int fd = accept(listen_fd, NULL, NULL);
+    close(listen_fd);
     CHECK(fd >= 0 && set_nonblocking(fd) == 0);
     struct test_client server = {.fd = fd};
 
     expect_message(&server, MSG_OPEN, 0, shared);
-    send_now(&server, MSG_STATE, 1, "base\n");
-    expect_buffer(0, "base");
+    send_now(&server, MSG_STATE, 1, text);
+    expect_buffer(0, lines);
+    return server;
+}
+
+static void test_delayed_acknowledgement(void)
+{
+    struct test_client server = start_editor_with_fake_server("base\n", "base");
 
     /* The user keeps typing while the first edit waits for SAVED. The
      * SAVED for the older text must not erase " two"; it gets sent next. */
@@ -826,15 +809,25 @@ static void test_delayed_acknowledgement(void)
     expect_buffer(0, "base one two");
     CHECK(wait_for_fd(server.fd, POLLIN, 200) == 0);
 
+    /* ":w" waits until the server has saved our edit, even when the
+     * server takes a few seconds to answer. We stay connected, and the
+     * buffer is no longer marked as modified. */
+    type_keys(0, "A slow\033:w\r");
+    expect_message(&server, MSG_EDIT, 4, "base one two slow\n");
+    sleep_ms(3000);
+    send_now(&server, MSG_SAVED, 5, "base one two slow\n");
+    wait_for_probe(0, ":call writefile([string(&modified) . ' ' . matchstr(luaeval('VimSync.status()'), 'synced\\|saving\\|Disconnected')], $VS_TEST_PROBE, 'b')\r",
+                   "0 synced");
+
     /* The connection dies with an edit pending: the editor keeps the text,
      * saves a draft, and marks the buffer as modified. */
     type_keys(0, "A offline\033");
-    expect_message(&server, MSG_EDIT, 4, "base one two offline\n");
+    expect_message(&server, MSG_EDIT, 5, "base one two slow offline\n");
     close_client(&server);
     wait_for_probe(0, ":call writefile([string(&modified) . ' ' . luaeval('VimSync.status()')[0:11]], $VS_TEST_PROBE, 'b')\r",
                    "1 Disconnected");
-    expect_buffer(0, "base one two offline");
-    CHECK(draft_exists("base one two offline\n"));
+    expect_buffer(0, "base one two slow offline");
+    CHECK(draft_exists("base one two slow offline\n"));
 
     /* ":write! somewhere" still works after disconnecting. */
     char path[512];
@@ -842,11 +835,45 @@ static void test_delayed_acknowledgement(void)
     snprintf(path, sizeof(path), "%s/offline-copy", root);
     snprintf(command, sizeof(command), ":write! %s\r", path);
     type_keys(0, command);
-    wait_for_file(path, "base one two offline\n");
+    wait_for_file(path, "base one two slow offline\n");
     type_keys(0, ":qa!\r");
     wait_for_editor_exit(0);
 
-    puts("PASS delayed acknowledgement, displaced unsent draft, connection loss and offline recovery");
+    puts("PASS delayed acknowledgement, slow :w, displaced unsent draft, connection loss and offline recovery");
+}
+
+/* ":w" gives up 10 s after it started, even when it had to send a
+ * second edit on the way (it doesn't get another 10 s for that one).
+ * Then it disconnects and keeps the text in a draft. */
+static void test_save_time_limit(void)
+{
+    struct test_client server = start_editor_with_fake_server("base\n", "base");
+
+    /* One edit waits for SAVED; the user types more and presses :w. */
+    type_keys(0, "A one\033");
+    expect_message(&server, MSG_EDIT, 1, "base one\n");
+    type_keys(0, "A two\033:w\r");
+    int64_t save_started = current_time_ms();
+
+    /* The first SAVED comes late, so :w sends the newer text, which never
+     * gets an answer. */
+    sleep_ms(4000);
+    send_now(&server, MSG_SAVED, 2, "base one\n");
+    expect_message(&server, MSG_EDIT, 2, "base one two\n");
+
+    /* The editor must close the connection about 10 s after :w started
+     * (we allow 1.5 s extra), not 10 s after the second edit. */
+    int time_left = (int)(save_started + 11500 - current_time_ms());
+    CHECK(wait_for_fd(server.fd, POLLIN, time_left) > 0);
+    char byte;
+    CHECK(read(server.fd, &byte, 1) == 0); /* 0 = the editor hung up */
+    CHECK(current_time_ms() - save_started >= 9000);
+    CHECK(draft_exists("base one two\n"));
+    close_client(&server);
+
+    type_keys(0, ":qa!\r");
+    wait_for_editor_exit(0);
+    puts("PASS :w gives up 10 s after it started and keeps a draft");
 }
 
 /* ------------------------------------------------------------------------
@@ -863,30 +890,21 @@ static int remove_entry(const char *path, const struct stat *info, int type, str
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 6);
+    CHECK(argc == 2);
     CHECK(realpath(argv[1], server_program) != NULL);
-    CHECK(realpath(argv[2], plugin_path) != NULL);
-    CHECK(realpath(argv[3], test_plugin_path) != NULL);
-    editor_program = argv[4];
-    const char *mode = argv[5];
 
     /* The launcher sits next to the server in the build folder. */
     strcpy(launcher_program, server_program);
     strcpy(strrchr(launcher_program, '/') + 1, "vimsync");
 
-    /* Find out whether this machine allows loopback TCP. */
+    /* The tests need TCP on 127.0.0.1. Some sandboxes block it. */
     unsigned bound_port;
     int listen_fd = listen_for_clients("127.0.0.1", "0", &bound_port);
-    if (listen_fd >= 0) {
-        use_tcp = 1;
-        close(listen_fd);
-    } else {
-        if ((errno != EPERM && errno != EACCES) || strcmp(mode, "tcp") == 0) {
-            perror("Cannot run loopback TCP tests");
-            return 1;
-        }
-        puts("Loopback networking denied. Using connected Unix stream pairs for integration tests.");
+    if (listen_fd < 0) {
+        perror("Cannot listen on 127.0.0.1 (the tests need loopback TCP)");
+        return 1;
     }
+    close(listen_fd);
 
     CHECK(mkdtemp(root) != NULL);
     atexit(stop_children);
@@ -900,7 +918,7 @@ int main(int argc, char **argv)
     test_protocol_and_parsing();
 
     /* Test 2: the launcher loads the plugin, and the commands exist. */
-    start_editor(0, -1, 1);
+    start_editor(0, 0);
     wait_for_probe(0, ":call writefile([string(exists(':VimSync')),luaeval('VimSync.status()')], $VS_TEST_PROBE, 'b')\r",
                    "2\nDisconnected");
     type_keys(0, ":qa!\r");
@@ -917,13 +935,17 @@ int main(int argc, char **argv)
     struct test_client restarted = join_document(shared, 1, "external\n");
     close_client(&restarted);
     test_two_editors();
-    stop_server();
 
     /* Test 5 */
+    test_empty_file();
+    stop_server();
+
+    /* Test 6 */
     test_delayed_acknowledgement();
+    test_save_time_limit();
 
     /* Clean up the test folder (only when everything passed). */
     CHECK(nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
-    printf("All tests passed (%s, %s).\n", editor_program, use_tcp ? "IPv4 TCP" : "connected Unix streams");
+    puts("All tests passed (Vim, IPv4 TCP).");
     return 0;
 }

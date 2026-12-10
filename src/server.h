@@ -22,7 +22,7 @@ struct client {
 struct server {
     const char *root_path; /* the shared folder, e.g. "/home/me/share" */
     int root_fd;           /* that folder, opened */
-    int listen_fd;         /* the listening TCP socket (-1 in some tests) */
+    int listen_fd;         /* the listening TCP socket */
     struct client clients[MAX_CLIENTS];
     struct document documents[MAX_CLIENTS]; /* at most one per client */
 };
