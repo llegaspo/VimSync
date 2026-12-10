@@ -1,331 +1,636 @@
-#include "editor.h"
-#include "merge.h"
-
+/*
+ * plugin.c - the editor side of VimSync.
+ *
+ * This file becomes vimsync.so, a Lua module that Vim or Neovim loads.
+ * Loading it creates these commands:
+ *
+ *   :VimSync IP:/path     connect and open the shared file in a new tab
+ *   :VimSyncStatus        show the connection state
+ *   :VimSyncDisconnect    send what's left, then disconnect
+ *
+ * How syncing works:
+ *   - A timer calls us every 75 ms. Each time we check whether the buffer
+ *     changed, send our new text to the server if it did, and apply
+ *     anything the server sent us.
+ *   - We only ever have ONE edit "in flight". While we wait for the
+ *     server's SAVED, the user keeps typing, and that newer text goes out
+ *     as soon as the SAVED arrives.
+ *   - Before an update from someone else replaces text we haven't saved
+ *     yet, we write our version to a draft file in /tmp, so no typing is
+ *     ever lost.
+ *
+ * Everything runs on the editor's main thread (timers are not threads),
+ * so an update from the server can never land in the middle of a keystroke.
+ */
 #include <errno.h>
 #include <lauxlib.h>
-#include <limits.h>
+#include <limits.h> /* PATH_MAX */
 #include <poll.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
-/* A single session per editor. Editor callbacks and nonblocking socket I/O
- * share the editor main thread, so applying a snapshot cannot interleave with typing. */
-static struct {
-    int fd, timer, connecting, buf, dirty, busy;
-    int64_t deadline;
-    uint32_t revision;
-    struct wire wire;
-    struct frame incoming; /* Owned here across editor calls that can raise an error. */
-    struct stamp stamp;
-    char *address, *local, *canonical, *sent;
-} session = {.fd = -1, .timer = -1};
-static char status_note[VS_ERROR] = "Disconnected", recovery[PATH_MAX];
+#include "editor.h"
+#include "network.h"
+#include "protocol.h"
 
-static char *copy(lua_State *L, const char *s)
+#define TIMER_INTERVAL_MS 75
+#define CONNECT_TIMEOUT_MS 5000  /* time to connect and receive the file */
+#define SAVE_TIMEOUT_MS 10000    /* time the server has to answer an EDIT */
+#define FLUSH_TIMEOUT_MS 2500    /* how long ":w" waits for everything to be saved */
+
+/* One editor can only be connected to one document at a time, so all of
+ * the connection's state lives in this single global struct. */
+static struct session {
+    int fd;                         /* socket to the server; -1 = not connected */
+    int timer;                      /* our repeating timer's id; -1 = none */
+    bool connecting;                /* connect() hasn't finished yet */
+    int buf;                        /* buffer number of the shared tab; 0 = not opened yet */
+    bool dirty;                     /* the buffer has changes we haven't sent yet */
+    bool busy;                      /* we're inside sync_once(); don't start another one */
+    int64_t deadline;               /* when to give up waiting for the server */
+    uint32_t revision;              /* latest revision the server told us about */
+    struct connection conn;
+    struct message incoming;        /* see the note in sync_with_server() */
+    struct buffer_state last_state; /* buffer state the last time we read it */
+    char *address;                  /* what the user typed after :VimSync */
+    char *local_text;               /* the buffer's text, the last time we read it */
+    char *server_text;              /* the server's latest text */
+    char *sent_text;                /* the EDIT we're waiting on; NULL = none */
+} session = { .fd = -1, .timer = -1 };
+
+static char status_message[ERROR_SIZE] = "Disconnected";
+static char last_draft_path[PATH_MAX]; /* shown by :VimSyncStatus */
+
+/* strdup() that raises a Lua error instead of returning NULL. */
+static char *copy_string(lua_State *L, const char *text)
 {
-    char *p = strdup(s);
-    if (!p) luaL_error(L, "Out of memory");
-    return p;
+    char *copy = strdup(text);
+    if (copy == NULL) {
+        luaL_error(L, "Out of memory");
+    }
+    return copy;
 }
 
-static int rescue(lua_State *L, const char *text)
+/* Save `text` to a new private file such as /tmp/vimsync-draft-a8Xk2Q,
+ * so it is never lost. Returns 0, or -1 if the file couldn't be written. */
+static int save_draft(lua_State *L, const char *text)
 {
-    const char *dir = getenv("TMPDIR");
-    if (!dir || *dir != '/') dir = "/tmp";
+    const char *folder = getenv("TMPDIR");
+    if (folder == NULL || folder[0] != '/') {
+        folder = "/tmp";
+    }
+
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/vimsync-draft-XXXXXX", dir);
-    if (n < 0 || (size_t)n >= sizeof(path)) { errno = ENAMETOOLONG; return -1; }
+    int length = snprintf(path, sizeof(path), "%s/vimsync-draft-XXXXXX", folder);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    /* mkstemp() swaps the XXXXXX for random letters and creates the file
+     * (readable only by us). */
     int fd = mkstemp(path);
-    if (fd < 0) return -1;
-    int err = write_all(fd, text, strlen(text)) < 0 || fsync(fd) < 0 ? errno : 0;
-    if (close(fd) < 0 && !err) err = errno;
-    if (err) { unlink(path); errno = err; return -1; }
-    strcpy(recovery, path);
+    if (fd < 0) {
+        return -1;
+    }
+    int saved_errno = 0;
+    if (write_all(fd, text, strlen(text)) < 0 || fsync(fd) < 0) {
+        saved_errno = errno;
+    }
+    if (close(fd) < 0 && saved_errno == 0) {
+        saved_errno = errno;
+    }
+    if (saved_errno != 0) {
+        unlink(path);
+        errno = saved_errno;
+        return -1;
+    }
+
+    strcpy(last_draft_path, path);
     lua_pushfstring(L, "Local recovery copy: %s", path);
-    editor_message(L, lua_tostring(L, -1));
+    editor_print(L, lua_tostring(L, -1));
     lua_pop(L, 1);
     return 0;
 }
 
-static void release(lua_State *L)
+/* ------------------------------------------------------------------------
+ * Starting and ending a session
+ * ------------------------------------------------------------------------ */
+
+/* Close the connection, stop the timer and free everything. The tab
+ * stays open (read-only) so the user can still look at it or save it. */
+static void end_session(lua_State *L)
 {
-    if (session.fd >= 0) close(session.fd);
+    if (session.fd >= 0) {
+        close(session.fd);
+    }
     session.fd = -1;
-    if (session.timer >= 0) editor_stop_timer(L, session.timer);
+
+    if (session.timer >= 0) {
+        editor_stop_timer(L, session.timer);
+    }
     session.timer = -1;
-    if (session.buf && editor_loaded(L, session.buf)) editor_detach(L, session.buf);
-    wire_free(&session.wire);
-    free(session.incoming.body);
-    session.incoming.body = NULL;
-    free(session.local); free(session.canonical); free(session.sent); free(session.address);
-    session.local = session.canonical = session.sent = session.address = NULL;
-    session.buf = session.dirty = session.connecting = 0;
+
+    if (session.buf != 0 && editor_buffer_is_loaded(L, session.buf)) {
+        editor_detach_buffer(L, session.buf);
+    }
+
+    connection_free(&session.conn);
+    free(session.incoming.text);
+    session.incoming.text = NULL;
+    free(session.local_text);
+    session.local_text = NULL;
+    free(session.server_text);
+    session.server_text = NULL;
+    free(session.sent_text);
+    session.sent_text = NULL;
+    free(session.address);
+    session.address = NULL;
+
+    session.buf = 0;
+    session.dirty = false;
+    session.connecting = false;
     session.revision = 0;
 }
 
-static void failed(lua_State *L, const char *reason)
+/* Something went wrong: save unsent typing to a draft, disconnect, and
+ * tell the user why. */
+static void disconnect_with_error(lua_State *L, const char *reason)
 {
-    snprintf(status_note, sizeof(status_note), "Disconnected: %.230s", reason);
-    if (session.buf && (session.dirty || session.sent)) {
-        if (session.local && rescue(L, session.local) < 0)
-            editor_message(L, "Could not save local recovery copy; use :write! /path/to/draft");
-        if (editor_loaded(L, session.buf)) editor_modified(L, session.buf, 1);
+    snprintf(status_message, sizeof(status_message), "Disconnected: %.230s", reason);
+
+    bool has_unsaved_typing = session.dirty || session.sent_text != NULL;
+    if (session.buf != 0 && has_unsaved_typing) {
+        if (session.local_text != NULL && save_draft(L, session.local_text) < 0) {
+            editor_print(L, "Could not save local recovery copy; use :write! /path/to/draft");
+        }
+        /* Show the [+] marker so the editor warns before quitting. */
+        if (editor_buffer_is_loaded(L, session.buf)) {
+            editor_set_modified(L, session.buf, 1);
+        }
     }
-    release(L);
-    editor_message(L, status_note);
+
+    end_session(L);
+    editor_print(L, status_message);
 }
 
-static int sample(lua_State *L, char *error)
+/* ------------------------------------------------------------------------
+ * Syncing
+ * ------------------------------------------------------------------------ */
+
+static bool same_buffer_state(struct buffer_state a, struct buffer_state b)
 {
-    if (!session.buf) return 0;
-    if (!editor_loaded(L, session.buf)) { strcpy(error, "Shared buffer was unloaded"); return -1; }
-    struct stamp current = editor_stamp(L, session.buf);
-    if (current.tick == session.stamp.tick && current.eol == session.stamp.eol &&
-        current.dos == session.stamp.dos) return 0;
-    char *text = editor_read(L, session.buf, current, error);
-    if (!text) return -1;
-    session.stamp = current;
-    if (strcmp(text, session.local)) {
-        free(session.local);
-        session.local = text;
-        session.dirty = 1;
-    } else free(text);
-    return 0;
+    return a.change_count == b.change_count &&
+           a.ends_with_newline == b.ends_with_newline &&
+           a.line_ending == b.line_ending;
 }
 
-static int submit(lua_State *L)
+/* If the user changed the buffer since last time, read the new text and
+ * mark it as dirty (not sent yet). Returns 0, or -1 with `error` filled. */
+static int check_buffer_for_changes(lua_State *L, char *error)
 {
-    if (!session.dirty || session.sent) return 0;
-    if (strcmp(session.local, session.canonical)) {
-        if (wire_queue(&session.wire, EDIT, session.revision, session.local) < 0) return -1;
-        session.sent = copy(L, session.local);
-        session.deadline = now_ms() + 10000;
-    } else editor_modified(L, session.buf, 0);
-    session.dirty = 0;
-    return 0;
-}
-
-static int receive_state(lua_State *L, struct frame *f, char *error)
-{
-    if (f->type == FAILURE) { snprintf(error, VS_ERROR, "%s", f->body); return -1; }
-    int ack = f->type == SAVED;
-    if ((!ack && f->type != STATE) || !f->revision || f->revision < session.revision ||
-        (ack && !session.sent) || !text_valid(f->body, f->length)) {
-        strcpy(error, "Invalid server snapshot"); return -1;
+    if (session.buf == 0) {
+        return 0; /* the tab isn't open yet */
     }
-    int initial = !session.buf;
-    if (initial) {
-        session.buf = editor_new(L, session.address);
-        session.local = copy(L, f->body);
-        session.canonical = copy(L, "");
-        editor_replace(L, session.buf, session.local);
+    if (!editor_buffer_is_loaded(L, session.buf)) {
+        strcpy(error, "Shared buffer was unloaded");
+        return -1;
+    }
+
+    /* Reading the whole buffer costs time, so check the cheap counters first. */
+    struct buffer_state now = editor_get_buffer_state(L, session.buf);
+    if (same_buffer_state(now, session.last_state)) {
+        return 0;
+    }
+
+    char *text = editor_read_buffer(L, session.buf, now, error);
+    if (text == NULL) {
+        return -1;
+    }
+    session.last_state = now;
+
+    if (strcmp(text, session.local_text) != 0) {
+        free(session.local_text);
+        session.local_text = text;
+        session.dirty = true;
     } else {
-        /* The acknowledgement of an edit in flight carries everything the server committed
-         * before it, merged with that edit, so a peer snapshot in between is skipped. */
-        if (!ack && session.sent) return 0;
-        /* Merge the server's text into the buffer, keeping typing the server hasn't seen.
-         * An acknowledgement is compared with the text that was sent, a peer snapshot with
-         * the last server text this buffer was built on. */
-        char *merged;
-        int rc = merge3(ack ? session.sent : session.canonical, session.local, f->body, &merged);
-        if (rc < 0) { strcpy(error, "Out of memory while merging"); return -1; }
-        if (rc > 0) {
-            /* Both sides changed the same lines: show the server's text, as everyone else
-             * sees it, and keep this editor's version in a draft. */
-            if (rescue(L, session.local) < 0) {
-                strcpy(error, "Could not preserve local edits before a remote replacement");
-                return -1;
-            }
-            merged = copy(L, f->body);
-        }
-        int changed = strcmp(merged, session.local) != 0;
-        free(session.local);
-        session.local = merged;
-        if (changed) editor_replace(L, session.buf, session.local);
+        free(text); /* e.g. the user typed a letter and deleted it again */
     }
-    session.stamp = editor_stamp(L, session.buf);
-    session.dirty = strcmp(session.local, f->body) != 0;
-    editor_modified(L, session.buf, session.dirty);
-    free(session.canonical);
-    session.canonical = f->body;
-    f->body = NULL;
-    session.revision = f->revision;
-    if (ack) { free(session.sent); session.sent = NULL; }
-    if (initial) editor_message(L, "Connected. Changes sync automatically.");
     return 0;
 }
 
-/* One pass may block only for the explicit save/close path. Timer calls use zero. */
-static int pump(lua_State *L, int timeout, char *error)
+/* Send our newest text to the server, unless an earlier EDIT is still
+ * waiting for its SAVED. Returns 0, or -1 if it couldn't be queued. */
+static int send_edit_if_needed(lua_State *L)
 {
-    if (sample(L, error) < 0) return -1;
-    for (int pass = 0; pass < 64; ++pass) {
-        if (submit(L) < 0) goto io_error;
-        if ((!session.buf || session.sent) && now_ms() >= session.deadline) {
-            strcpy(error, "Timed out waiting for the server"); return -1;
+    if (!session.dirty || session.sent_text != NULL) {
+        return 0;
+    }
+
+    if (strcmp(session.local_text, session.server_text) != 0) {
+        if (queue_message(&session.conn, MSG_EDIT, session.revision, session.local_text) < 0) {
+            return -1;
         }
-        struct pollfd p = {.fd = session.fd, .events = POLLIN};
-        if (session.connecting || bytes_size(&session.wire.output)) p.events |= POLLOUT;
-        int ready = poll(&p, 1, pass ? 0 : timeout);
-        if (ready < 0 && errno == EINTR) return 0;
-        if (ready < 0) goto io_error;
-        if (!ready) return 0;
-        if (session.connecting) {
-            if (tcp_finish_connect(session.fd) < 0) goto io_error;
-            session.connecting = 0;
+        session.sent_text = copy_string(L, session.local_text);
+        session.deadline = current_time_ms() + SAVE_TIMEOUT_MS;
+    } else {
+        /* The user changed the text back to what the server already has. */
+        editor_set_modified(L, session.buf, 0);
+    }
+    session.dirty = false;
+    return 0;
+}
+
+/* Handle one STATE, SAVED or FAILURE message from the server.
+ * Returns 0, or -1 with `error` filled (which disconnects us). */
+static int handle_server_message(lua_State *L, struct message *msg, char *error)
+{
+    if (msg->type == MSG_FAILURE) {
+        snprintf(error, ERROR_SIZE, "%s", msg->text);
+        return -1;
+    }
+
+    /* SAVED = the server stored OUR edit. STATE = the server's text
+     * changed (first message, or someone else's edit). */
+    bool is_saved = (msg->type == MSG_SAVED);
+
+    /* Sanity checks: revisions never go backwards, and a SAVED must be
+     * for exactly the text we sent. */
+    bool valid = (is_saved || msg->type == MSG_STATE) &&
+                 msg->revision != 0 &&
+                 msg->revision >= session.revision &&
+                 is_valid_text(msg->text, msg->length);
+    if (is_saved && (session.sent_text == NULL || strcmp(session.sent_text, msg->text) != 0)) {
+        valid = false;
+    }
+    if (!valid) {
+        strcpy(error, "Invalid server snapshot");
+        return -1;
+    }
+
+    /* The very first message is the file itself: open a tab for it. */
+    bool first_message = (session.buf == 0);
+    if (first_message) {
+        session.buf = editor_open_shared_tab(L, session.address);
+        session.local_text = copy_string(L, "");
+    }
+
+    /* Someone else's text is about to replace typing the server never
+     * got. Save our version to a draft file first. */
+    bool has_unsaved_typing = session.dirty || session.sent_text != NULL;
+    if (!is_saved && !first_message && has_unsaved_typing &&
+        strcmp(session.local_text, msg->text) != 0 &&
+        strcmp(session.local_text, session.server_text) != 0) {
+        if (save_draft(L, session.local_text) < 0) {
+            strcpy(error, "Could not preserve local edits before a remote replacement");
+            return -1;
         }
-        if ((p.revents & POLLOUT) && wire_write(&session.wire, session.fd) < 0) goto io_error;
-        if (p.revents & (POLLIN | POLLHUP)) {
-            if (wire_read(&session.wire, session.fd) < 0) goto io_error;
-            int next;
-            while ((next = wire_next(&session.wire, &session.incoming)) > 0) {
-                int result = receive_state(L, &session.incoming, error);
-                free(session.incoming.body);
-                session.incoming.body = NULL;
-                if (result < 0) return -1;
-            }
-            if (next < 0) goto io_error;
+    }
+
+    /* Put the server's text in the buffer. One exception: a SAVED for an
+     * older edit while the user has typed more since then. Replacing the
+     * buffer would erase that newer typing, which we send next instead. */
+    if (!is_saved || !session.dirty) {
+        if (first_message || strcmp(session.local_text, msg->text) != 0) {
+            editor_replace_buffer(L, session.buf, msg->text);
+            char *new_local = copy_string(L, msg->text);
+            free(session.local_text);
+            session.local_text = new_local;
+        } else {
+            editor_set_modified(L, session.buf, 0);
         }
-        if (p.revents & (POLLERR | POLLNVAL)) { errno = ECONNRESET; goto io_error; }
+        /* Remember the buffer as it is now, so the change WE just made
+         * isn't mistaken for typing and sent back to the server. */
+        session.last_state = editor_get_buffer_state(L, session.buf);
+        session.dirty = false;
+    }
+
+    /* The server's text is now the official version. We keep msg->text
+     * instead of copying it, so set it to NULL to stop it being freed. */
+    free(session.server_text);
+    session.server_text = msg->text;
+    msg->text = NULL;
+    session.revision = msg->revision;
+
+    if (is_saved) {
+        free(session.sent_text);
+        session.sent_text = NULL;
+    }
+    if (first_message) {
+        editor_print(L, "Connected. Changes sync automatically.");
     }
     return 0;
-io_error:
-    snprintf(error, VS_ERROR, "Connection: %s", strerror(errno));
+}
+
+/* Fill `error` with "Connection: <reason>" and return -1. */
+static int connection_error(char *error)
+{
+    snprintf(error, ERROR_SIZE, "Connection: %s", strerror(errno));
     return -1;
 }
 
-/* Protect the C state as well if an editor API reports an error via Lua. */
-static int run_pump(lua_State *L)
+/*
+ * One round of syncing: read the buffer, send, receive.
+ * Only the first poll() may wait (up to timeout_ms); timer calls pass 0
+ * so typing never lags. Returns 0, or -1 with `error` filled.
+ */
+static int sync_with_server(lua_State *L, int timeout_ms, char *error)
 {
-    char error[VS_ERROR];
-    if (pump(L, (int)lua_tointeger(L, 1), error) < 0) return luaL_error(L, "%s", error);
+    if (check_buffer_for_changes(L, error) < 0) {
+        return -1;
+    }
+
+    /* Loop a few times so one call can send, receive a reply, and send
+     * again. 64 rounds is just a safety limit. */
+    for (int round = 0; round < 64; round++) {
+        if (send_edit_if_needed(L) < 0) {
+            return connection_error(error);
+        }
+
+        bool waiting_for_server = (session.buf == 0 || session.sent_text != NULL);
+        if (waiting_for_server && current_time_ms() >= session.deadline) {
+            strcpy(error, "Timed out waiting for the server");
+            return -1;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = session.fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (session.connecting || session.conn.outgoing.length > 0) {
+            pfd.events |= POLLOUT;
+        }
+
+        int wait_ms = 0;
+        if (round == 0) {
+            wait_ms = timeout_ms;
+        }
+        int ready = poll(&pfd, 1, wait_ms);
+        if (ready < 0 && errno == EINTR) {
+            return 0;
+        }
+        if (ready < 0) {
+            return connection_error(error);
+        }
+        if (ready == 0) {
+            return 0; /* nothing more to do right now */
+        }
+
+        if (session.connecting) {
+            if (finish_connecting(session.fd) < 0) {
+                return connection_error(error);
+            }
+            session.connecting = false;
+        }
+
+        if ((pfd.revents & POLLOUT) && send_bytes(&session.conn, session.fd) < 0) {
+            return connection_error(error);
+        }
+
+        if (pfd.revents & (POLLIN | POLLHUP)) {
+            if (receive_bytes(&session.conn, session.fd) < 0) {
+                return connection_error(error);
+            }
+            /* Handle every complete message we have. The message is kept in
+             * session.incoming (not a local variable) because an editor
+             * call can raise a Lua error, which jumps right out of this
+             * function. end_session() can still free it then. */
+            while (true) {
+                int result = next_message(&session.conn, &session.incoming);
+                if (result == 0) {
+                    break;
+                }
+                if (result < 0) {
+                    return connection_error(error);
+                }
+                int handled = handle_server_message(L, &session.incoming, error);
+                free(session.incoming.text);
+                session.incoming.text = NULL;
+                if (handled < 0) {
+                    return -1;
+                }
+            }
+        }
+
+        if (pfd.revents & (POLLERR | POLLNVAL)) {
+            errno = ECONNRESET;
+            return connection_error(error);
+        }
+    }
     return 0;
 }
 
-static int drive(lua_State *L, int timeout)
+/* sync_with_server() packaged as a Lua function, so it can run inside
+ * lua_pcall(). Argument 1 is the timeout in milliseconds. */
+static int sync_step_for_pcall(lua_State *L)
 {
-    lua_pushcfunction(L, run_pump);
-    lua_pushinteger(L, timeout);
-    session.busy = 1;
-    int rc = lua_pcall(L, 1, 0, 0);
-    session.busy = 0;
-    if (rc) {
-        failed(L, lua_tostring(L, -1));
+    char error[ERROR_SIZE];
+    int timeout_ms = (int)lua_tointeger(L, 1);
+    if (sync_with_server(L, timeout_ms, error) < 0) {
+        return luaL_error(L, "%s", error);
+    }
+    return 0;
+}
+
+/*
+ * Run one sync step safely. Editor functions report problems by raising
+ * a Lua error, which jumps (longjmp) straight out of our C code. lua_pcall()
+ * catches that, so we can always clean up: on any error we save a draft
+ * and disconnect. Returns 0, or -1 if we got disconnected.
+ */
+static int sync_once(lua_State *L, int timeout_ms)
+{
+    lua_pushcfunction(L, sync_step_for_pcall);
+    lua_pushinteger(L, timeout_ms);
+
+    session.busy = true;
+    int failed = lua_pcall(L, 1, 0, 0);
+    session.busy = false;
+
+    if (failed) {
+        disconnect_with_error(L, lua_tostring(L, -1)); /* the error message is on top */
         lua_pop(L, 1);
         return -1;
     }
     return 0;
 }
 
-static int tick(lua_State *L)
+/* Called by the editor's timer every 75 ms. */
+static int on_timer(lua_State *L)
 {
-    if (session.fd >= 0 && !session.busy) drive(L, 0);
+    if (session.fd >= 0 && !session.busy) {
+        sync_once(L, 0);
+    }
     return 0;
 }
 
-static int connect_editor(lua_State *L)
+/* Keep syncing (for up to 2.5 s) until the server has saved everything. */
+static int flush_pending_edits(lua_State *L)
 {
-    const char *address = luaL_checkstring(L, 1);
-    if (session.fd >= 0) return luaL_error(L, "Use :VimSyncDisconnect before joining another file");
-    struct target target;
-    if (target_parse(address, &target) < 0)
-        return luaL_error(L, "Use IP:/absolute/server/path or IP:port:/absolute/server/path");
-    int fd = tcp_connect(target.host, target.port);
-    if (fd < 0) return luaL_error(L, "Connect: %s", strerror(errno));
-    session.fd = fd;
-    session.address = copy(L, address);
-    session.connecting = 1;
-    session.deadline = now_ms() + 5000;
-    if (wire_queue(&session.wire, OPEN, 0, target.path) < 0 ||
-        (session.timer = editor_timer(L, 75, tick)) < 0) {
-        release(L); return luaL_error(L, "Could not initialize session");
+    int64_t give_up_at = current_time_ms() + FLUSH_TIMEOUT_MS;
+    do {
+        if (sync_once(L, 0) < 0) {
+            return -1;
+        }
+        bool all_saved = !session.dirty &&
+                         session.sent_text == NULL &&
+                         session.conn.outgoing.length == 0;
+        if (all_saved) {
+            return 0;
+        }
+        if (sync_once(L, 50) < 0) {
+            return -1;
+        }
+    } while (current_time_ms() < give_up_at);
+
+    disconnect_with_error(L, "Save acknowledgement timed out");
+    return -1;
+}
+
+/* ------------------------------------------------------------------------
+ * Functions the editor calls (VimSync.connect(), VimSync.save(), ...)
+ * ------------------------------------------------------------------------ */
+
+/* VimSync.connect("IP:/path"), used by :VimSync */
+static int vimsync_connect(lua_State *L)
+{
+    const char *address_text = luaL_checkstring(L, 1);
+    if (session.fd >= 0) {
+        return luaL_error(L, "Use :VimSyncDisconnect before joining another file");
     }
-    drive(L, 0);
+
+    struct address address;
+    if (parse_address(address_text, &address) < 0) {
+        return luaL_error(L, "Use IP:/absolute/server/path or IP:port:/absolute/server/path");
+    }
+
+    int fd = connect_to_server(address.host, address.port);
+    if (fd < 0) {
+        return luaL_error(L, "Connect: %s", strerror(errno));
+    }
+
+    session.fd = fd;
+    session.address = copy_string(L, address_text);
+    session.connecting = true;
+    session.deadline = current_time_ms() + CONNECT_TIMEOUT_MS;
+
+    /* Ask for the file, and start the timer that keeps us in sync. */
+    bool ok = queue_message(&session.conn, MSG_OPEN, 0, address.path) == 0;
+    if (ok) {
+        session.timer = editor_start_timer(L, TIMER_INTERVAL_MS, on_timer);
+        ok = session.timer >= 0;
+    }
+    if (!ok) {
+        end_session(L);
+        return luaL_error(L, "Could not initialize session");
+    }
+
+    sync_once(L, 0);
     lua_pushboolean(L, session.fd >= 0);
     return 1;
 }
 
-/* Waits up to 2.5 s for the server to acknowledge everything typed so far.
- * Returns 0 when it has, 1 while still waiting, -1 after the session failed. */
-static int flush(lua_State *L)
+/* VimSync.save(buf), run by ":w" in the shared tab. Waits until the
+ * server has saved everything, so ":wq" doesn't lose the last edit. */
+static int vimsync_save(lua_State *L)
 {
-    int64_t until = now_ms() + 2500;
-    do {
-        if (drive(L, 0) < 0) return -1;
-        if (!session.dirty && !session.sent && !bytes_size(&session.wire.output)) return 0;
-        if (drive(L, 50) < 0) return -1;
-    } while (now_ms() < until);
-    return 1;
-}
-
-static int save(lua_State *L)
-{
-    if (session.busy || session.fd < 0 || session.buf != luaL_checkinteger(L, 1))
+    if (session.busy || session.fd < 0 || session.buf != luaL_checkinteger(L, 1)) {
         return luaL_error(L, "Disconnected buffer. Use :write! /path/to/draft");
-    int rc = flush(L);
-    if (rc < 0) return luaL_error(L, "%s", status_note);
-    /* A slow server is not a lost one: keep syncing, and disconnect only on the 10 s timeout. */
-    if (rc > 0) return luaL_error(L, "The server has not confirmed the save yet; VimSync keeps syncing in the background");
-    return 0;
-}
-
-static int disconnect_editor(lua_State *L)
-{
-    if (session.fd < 0 || session.busy) return 0;
-    if (session.buf) {
-        int rc = flush(L);
-        if (rc < 0) return 0;
-        if (rc > 0) { failed(L, "Save acknowledgement timed out"); return 0; }
     }
-    release(L);
-    strcpy(status_note, "Disconnected");
+    if (flush_pending_edits(L) < 0) {
+        return luaL_error(L, "%s", status_message);
+    }
     return 0;
 }
 
-static int detach(lua_State *L)
+/* VimSync.disconnect(), used by :VimSyncDisconnect and when the editor quits. */
+static int vimsync_disconnect(lua_State *L)
 {
-    if (session.buf == luaL_checkinteger(L, 1)) return disconnect_editor(L);
+    if (session.fd < 0 || session.busy) {
+        return 0;
+    }
+    if (session.buf != 0 && flush_pending_edits(L) < 0) {
+        return 0; /* already disconnected, and a draft was saved */
+    }
+    end_session(L);
+    strcpy(status_message, "Disconnected");
     return 0;
 }
 
-static int status(lua_State *L)
+/* VimSync.detach(buf), run when the shared buffer is closed. */
+static int vimsync_detach(lua_State *L)
 {
-    if (session.fd >= 0 && !session.busy) drive(L, 0);
-    if (session.fd < 0) lua_pushstring(L, status_note);
-    else if (!session.buf) lua_pushfstring(L, "Connecting to %s", session.address);
-    else {
+    if (session.buf == luaL_checkinteger(L, 1)) {
+        return vimsync_disconnect(L);
+    }
+    return 0;
+}
+
+/* VimSync.status(), used by :VimSyncStatus. Returns a string like
+ * "127.0.0.1:/home/me/notes.txt | revision 4 | synced". */
+static int vimsync_status(lua_State *L)
+{
+    if (session.fd >= 0 && !session.busy) {
+        sync_once(L, 0); /* refresh first */
+    }
+
+    if (session.fd < 0) {
+        lua_pushstring(L, status_message);
+    } else if (session.buf == 0) {
+        lua_pushfstring(L, "Connecting to %s", session.address);
+    } else {
+        /* lua_pushfstring() has no %u, so format the number ourselves. */
         char revision[24];
         snprintf(revision, sizeof(revision), "%u", session.revision);
-        lua_pushfstring(L, "%s | revision %s | %s", session.address, revision,
-                        session.dirty || session.sent ? "saving" : "synced");
+        const char *state = "synced";
+        if (session.dirty || session.sent_text != NULL) {
+            state = "saving";
+        }
+        lua_pushfstring(L, "%s | revision %s | %s", session.address, revision, state);
     }
-    if (*recovery) { lua_pushfstring(L, " | recovery %s", recovery); lua_concat(L, 2); }
+
+    if (last_draft_path[0] != '\0') {
+        lua_pushfstring(L, " | recovery %s", last_draft_path);
+        lua_concat(L, 2); /* join the two strings on top of the stack */
+    }
     return 1;
 }
 
+/*
+ * Lua calls this when the module is loaded:
+ *   package.loadlib(".../vimsync.so", "luaopen_vimsync")()
+ * It creates the global VimSync table and the editor commands.
+ */
 int luaopen_vimsync(lua_State *L)
 {
-    static const luaL_Reg methods[] = {
-        {"connect", connect_editor}, {"save", save}, {"disconnect", disconnect_editor},
-        {"detach", detach}, {"status", status}, {NULL, NULL}
+    static const luaL_Reg functions[] = {
+        {"connect", vimsync_connect},
+        {"save", vimsync_save},
+        {"disconnect", vimsync_disconnect},
+        {"detach", vimsync_detach},
+        {"status", vimsync_status},
+        {NULL, NULL}
     };
+
     lua_newtable(L);
-    for (const luaL_Reg *m = methods; m->name; ++m) {
-        lua_pushcfunction(L, m->func);
-        lua_setfield(L, -2, m->name);
+    for (int i = 0; functions[i].name != NULL; i++) {
+        lua_pushcfunction(L, functions[i].func);
+        lua_setfield(L, -2, functions[i].name); /* table.connect = vimsync_connect, ... */
     }
     lua_pushvalue(L, -1);
-    lua_setglobal(L, "VimSync");
-    /* Editor command declarations delegate directly to the C entry points. */
-    editor_command(L, "command! -nargs=1 VimSync call luaeval('VimSync.connect(_A)', <q-args>)");
-    editor_command(L, "command! VimSyncStatus echo luaeval('VimSync.status()')");
-    editor_command(L, "command! VimSyncDisconnect lua VimSync.disconnect()");
-    editor_command(L, "augroup VimSyncEvents");
-    editor_command(L, "autocmd! VimLeavePre");
-    editor_command(L, "autocmd VimLeavePre * lua VimSync.disconnect()");
-    editor_command(L, "augroup END");
+    lua_setglobal(L, "VimSync"); /* also make the table the global VimSync */
+
+    editor_run_command(L, "command! -nargs=1 VimSync call luaeval('VimSync.connect(_A)', <q-args>)");
+    editor_run_command(L, "command! VimSyncStatus echo luaeval('VimSync.status()')");
+    editor_run_command(L, "command! VimSyncDisconnect lua VimSync.disconnect()");
+
+    /* When the editor quits, send whatever is left first. */
+    editor_run_command(L, "augroup VimSyncEvents");
+    editor_run_command(L, "autocmd! VimLeavePre");
+    editor_run_command(L, "autocmd VimLeavePre * lua VimSync.disconnect()");
+    editor_run_command(L, "augroup END");
     return 1;
 }

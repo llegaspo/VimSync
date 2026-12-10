@@ -1,88 +1,110 @@
+# VimSync Makefile
+#
+#   make            build the server, the launcher and the editor plugin(s)
+#   make test       run the whole test suite with Neovim
+#   make test-tcp   same, but fail instead of falling back if TCP is blocked
+#   make test-vim   run the test suite with classic Vim (needs Vim with +lua)
+#   make clean      delete the build folder
+
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -Isrc
-WARN = -std=c11 -Wall -Wextra -Wpedantic -pthread
+WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
+COMPILE = $(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS)
 BUILD ?= build
-VIM_LUA_PKG ?= lua5.4
-NVIM_LUA_PKG ?= luajit
-TEST_EDITOR ?= vim
-VIM_ABI := $(if $(findstring luajit,$(VIM_LUA_PKG)),luajit,$(shell $(PKG_CONFIG) --modversion $(VIM_LUA_PKG) 2>/dev/null | cut -d. -f1,2))
-HAVE_VIM_LUA := $(shell $(PKG_CONFIG) --exists $(VIM_LUA_PKG) 2>/dev/null && echo yes)
-HAVE_NVIM_LUA := $(shell $(PKG_CONFIG) --exists $(NVIM_LUA_PKG) 2>/dev/null && echo yes)
-VIM_MODULE = $(BUILD)/vim/$(VIM_ABI)/vimsync.so
-NVIM_MODULE = $(BUILD)/nvim/vimsync.so
-VIM_TEST_MODULE = $(BUILD)/test-vim-$(VIM_ABI).so
-NVIM_TEST_MODULE = $(BUILD)/test-nvim.so
-TEST_MODULE = $(if $(filter nvim,$(TEST_EDITOR)),$(NVIM_TEST_MODULE),$(VIM_TEST_MODULE))
-COMMON = src/wire.c src/merge.c
-SERVER = src/server.c src/storage.c $(COMMON)
-PLUGIN = src/plugin.c src/editor.c $(COMMON)
-HEADERS = src/wire.h src/merge.h src/server.h src/storage.h
-COMPILE = $(CC) $(CPPFLAGS) $(CFLAGS) $(WARN)
-VIM_LUA = $$($(PKG_CONFIG) --cflags $(VIM_LUA_PKG))
-NVIM_LUA = -DVIMSYNC_NVIM $$($(PKG_CONFIG) --cflags $(NVIM_LUA_PKG))
 
-ifeq ($(filter vim nvim,$(TEST_EDITOR)),)
-$(error TEST_EDITOR must be vim or nvim)
+# --- Lua -----------------------------------------------------------------
+# The plugin is a Lua module, so it is compiled against the editor's Lua.
+# Neovim always uses LuaJIT (which reports itself as Lua 5.1).
+NVIM_LUA_PKG ?= luajit
+
+# Classic Vim can be built with different Lua versions, and a plugin built
+# for the wrong one silently fails to load. So we ask the installed Vim
+# which Lua it has ("5.4", "5.5", or "5.1" for LuaJIT). You can still pick
+# one yourself, e.g.  make test-vim VIM_LUA_PKG=lua5.4
+ifndef VIM_LUA_PKG
+VIMS_LUA := $(shell vim -Nu NONE -i NONE -es '+lua io.write(_VERSION:sub(5))' '+qa!' </dev/null 2>/dev/null)
+ifeq ($(VIMS_LUA),5.1)
+VIM_LUA_PKG = luajit
+else ifneq ($(VIMS_LUA),)
+VIM_LUA_PKG = lua$(VIMS_LUA)
+else
+# No Vim with +lua installed: fall back to Lua 5.4.
+VIM_LUA_PKG = lua5.4
+endif
 endif
 
-.PHONY: all server client vim nvim check-vim-lua check-nvim-lua test test-tcp test-vim test-nvim clean
-# Build each editor module whose Lua headers are installed; `make vim` or `make nvim` insists.
-all: server client $(if $(HAVE_VIM_LUA),vim) $(if $(HAVE_NVIM_LUA),nvim)
-	@test -n "$(HAVE_VIM_LUA)$(HAVE_NVIM_LUA)" || { \
-		echo "No editor module built: install Lua headers for Vim ($(VIM_LUA_PKG)) or Neovim ($(NVIM_LUA_PKG))." >&2; exit 1; }
+# The Lua version ("5.1", "5.4", ...) is part of the plugin's folder name,
+# so the launcher can load the right one at runtime.
+VIM_LUA_VERSION = $(if $(findstring luajit,$(VIM_LUA_PKG)),5.1,$(shell $(PKG_CONFIG) --modversion $(VIM_LUA_PKG) 2>/dev/null | cut -d. -f1,2))
+HAVE_VIM_LUA := $(shell $(PKG_CONFIG) --exists $(VIM_LUA_PKG) 2>/dev/null && echo yes)
+
+NVIM_LUA_CFLAGS = $$($(PKG_CONFIG) --cflags $(NVIM_LUA_PKG))
+NVIM_LUA_LIBS = $$($(PKG_CONFIG) --libs $(NVIM_LUA_PKG))
+VIM_LUA_CFLAGS = -DVIMSYNC_CLASSIC $$($(PKG_CONFIG) --cflags $(VIM_LUA_PKG))
+VIM_LUA_LIBS = $$($(PKG_CONFIG) --libs $(VIM_LUA_PKG))
+
+# --- Source files ----------------------------------------------------------
+SHARED_SRC = src/protocol.c src/network.c
+SERVER_SRC = src/server.c src/document.c $(SHARED_SRC)
+PLUGIN_SRC = src/plugin.c src/editor.c $(SHARED_SRC)
+HEADERS = src/protocol.h src/network.h src/document.h src/server.h src/editor.h
+
+# --- What gets built -------------------------------------------------------
+NVIM_PLUGIN = $(BUILD)/nvim/5.1/vimsync.so
+VIM_PLUGIN = $(BUILD)/vim/$(VIM_LUA_VERSION)/vimsync.so
+
+# The test versions of the plugin replace connect_to_server() and
+# finish_connecting() with tests/connected.c (the linker's --wrap option),
+# so the tests still work on machines that block loopback TCP.
+TEST_WRAP = -Wl,--wrap=connect_to_server,--wrap=finish_connecting
+
+.PHONY: all server client nvim vim test test-tcp test-vim clean
+
+all: server nvim $(if $(HAVE_VIM_LUA),vim)
 server: $(BUILD)/vimsync-server
 client: $(BUILD)/vimsync
-vim: client $(VIM_MODULE)
-nvim: client $(NVIM_MODULE)
+nvim: client $(NVIM_PLUGIN)
+vim: client $(VIM_PLUGIN)
 
-check-vim-lua:
-	@$(PKG_CONFIG) --exists $(VIM_LUA_PKG) || { \
-		echo "Lua development package '$(VIM_LUA_PKG)' not found. Install the headers matching Vim's Lua and set VIM_LUA_PKG." >&2; exit 1; }
-
-check-nvim-lua:
-	@$(PKG_CONFIG) --exists $(NVIM_LUA_PKG) || { \
-		echo "Lua development package '$(NVIM_LUA_PKG)' not found. Install the LuaJIT headers for Neovim or set NVIM_LUA_PKG." >&2; exit 1; }
-
-$(BUILD)/vimsync-server: src/main.c $(SERVER) $(HEADERS)
+$(BUILD)/vimsync-server: src/server_main.c $(SERVER_SRC) $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) $(LDFLAGS) -o $@ src/main.c $(SERVER) $(LDLIBS)
+	$(COMPILE) $(LDFLAGS) -o $@ src/server_main.c $(SERVER_SRC) $(LDLIBS)
 
-$(BUILD)/vimsync: src/launch.c $(COMMON) src/wire.h src/merge.h
+$(BUILD)/vimsync: src/launcher.c $(SHARED_SRC) $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) $(LDFLAGS) -o $@ src/launch.c $(COMMON) $(LDLIBS)
+	$(COMPILE) $(LDFLAGS) -o $@ src/launcher.c $(SHARED_SRC) $(LDLIBS)
 
-$(VIM_MODULE): $(PLUGIN) src/editor.h src/wire.h src/merge.h | check-vim-lua
+$(NVIM_PLUGIN): $(PLUGIN_SRC) $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) -fPIC -shared $(VIM_LUA) $(LDFLAGS) -o $@ $(PLUGIN) $$($(PKG_CONFIG) --libs $(VIM_LUA_PKG)) $(LDLIBS)
+	$(COMPILE) -fPIC -shared $(NVIM_LUA_CFLAGS) $(LDFLAGS) -o $@ $(PLUGIN_SRC) $(NVIM_LUA_LIBS) $(LDLIBS)
 
-$(NVIM_MODULE): $(PLUGIN) src/editor.h src/wire.h src/merge.h | check-nvim-lua
+$(VIM_PLUGIN): $(PLUGIN_SRC) $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) -fPIC -shared $(NVIM_LUA) $(LDFLAGS) -o $@ $(PLUGIN) $$($(PKG_CONFIG) --libs $(NVIM_LUA_PKG)) $(LDLIBS)
+	$(COMPILE) -fPIC -shared $(VIM_LUA_CFLAGS) $(LDFLAGS) -o $@ $(PLUGIN_SRC) $(VIM_LUA_LIBS) $(LDLIBS)
 
-$(BUILD)/test-suite: tests/test.c $(SERVER) $(HEADERS)
+# --- Tests -----------------------------------------------------------------
+$(BUILD)/test-suite: tests/test.c $(SERVER_SRC) $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) $(LDFLAGS) -o $@ tests/test.c $(SERVER) -lutil $(LDLIBS)
+	$(COMPILE) $(LDFLAGS) -o $@ tests/test.c $(SERVER_SRC) -lutil $(LDLIBS)
 
-# Test modules connect through a socket the test suite hands over when loopback TCP is blocked.
-$(VIM_TEST_MODULE): $(PLUGIN) tests/connected.c src/editor.h src/wire.h src/merge.h | check-vim-lua
+$(BUILD)/test-nvim.so: $(PLUGIN_SRC) tests/connected.c $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) -fPIC -shared $(VIM_LUA) $(LDFLAGS) -Wl,--wrap=tcp_connect,--wrap=tcp_finish_connect -o $@ $(PLUGIN) tests/connected.c $$($(PKG_CONFIG) --libs $(VIM_LUA_PKG)) $(LDLIBS)
+	$(COMPILE) -fPIC -shared $(NVIM_LUA_CFLAGS) $(LDFLAGS) $(TEST_WRAP) -o $@ $(PLUGIN_SRC) tests/connected.c $(NVIM_LUA_LIBS) $(LDLIBS)
 
-$(NVIM_TEST_MODULE): $(PLUGIN) tests/connected.c src/editor.h src/wire.h src/merge.h | check-nvim-lua
+$(BUILD)/test-vim-$(VIM_LUA_VERSION).so: $(PLUGIN_SRC) tests/connected.c $(HEADERS)
 	@mkdir -p $(@D)
-	$(COMPILE) -fPIC -shared $(NVIM_LUA) $(LDFLAGS) -Wl,--wrap=tcp_connect,--wrap=tcp_finish_connect -o $@ $(PLUGIN) tests/connected.c $$($(PKG_CONFIG) --libs $(NVIM_LUA_PKG)) $(LDLIBS)
+	$(COMPILE) -fPIC -shared $(VIM_LUA_CFLAGS) $(LDFLAGS) $(TEST_WRAP) -o $@ $(PLUGIN_SRC) tests/connected.c $(VIM_LUA_LIBS) $(LDLIBS)
 
-test test-tcp: server $(TEST_EDITOR) $(BUILD)/test-suite $(TEST_MODULE)
-	@command -v $(TEST_EDITOR) >/dev/null || { echo "Tests need $(TEST_EDITOR) on PATH (Vim 9 with +lua and +timers, or Neovim 0.7+)." >&2; exit 1; }
-	$(BUILD)/test-suite $(BUILD)/vimsync-server $(TEST_MODULE) $(TEST_EDITOR) $(if $(filter test-tcp,$@),tcp,auto)
+# Arguments: server, plugin, test plugin, editor, and "tcp" (TCP only) or
+# "auto" (fall back to Unix socket pairs if TCP is blocked).
+test test-tcp: server nvim $(BUILD)/test-suite $(BUILD)/test-nvim.so
+	$(BUILD)/test-suite $(BUILD)/vimsync-server $(NVIM_PLUGIN) $(BUILD)/test-nvim.so nvim $(if $(filter test-tcp,$@),tcp,auto)
 
-test-vim:
-	@$(MAKE) --no-print-directory test TEST_EDITOR=vim
-
-test-nvim:
-	@$(MAKE) --no-print-directory test TEST_EDITOR=nvim
+test-vim: server vim $(BUILD)/test-suite $(BUILD)/test-vim-$(VIM_LUA_VERSION).so
+	@command -v vim >/dev/null || { echo "test-vim requires classic Vim with +lua and +timers" >&2; exit 1; }
+	$(BUILD)/test-suite $(BUILD)/vimsync-server $(VIM_PLUGIN) $(BUILD)/test-vim-$(VIM_LUA_VERSION).so vim auto
 
 clean:
 	$(RM) -r $(BUILD)
