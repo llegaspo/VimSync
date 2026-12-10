@@ -69,9 +69,9 @@ The server checks the current file against its in-memory copy before accepting a
 
 ## How the synchronization works
 
-1. **The native plugin samples the shared buffer every 75 ms** when the editor event loop can run. It checks the buffer's change counter and line-ending options, reads text when they change, and submits at most one outstanding snapshot. Typing during a pending save stays in the buffer. An acknowledgement for earlier text lets the client send the newer edit. [Client implementation](src/plugin.c)
+1. **The native plugin samples the shared buffer every 75 ms** when the editor event loop can run. Each time it reads the whole buffer, compares it with the text it saw last time, and submits at most one outstanding snapshot. Typing during a pending save stays in the buffer. An acknowledgement for earlier text lets the client send the newer edit. [Client implementation](src/plugin.c)
 2. **The server uses a nonblocking `poll()` loop** for up to 32 connected clients. Each open document has its own current bytes, revision, and subscribers. The server commits an update to disk before acknowledging the author and sending the new state to the other subscribers. Identical submissions receive an acknowledgement at the same revision. A fresh session starts at revision 1 when the first participant opens the file after everyone has left. [Server](src/server.c) · [Persistence and recovery](src/document.c)
-3. **The plugin applies received text directly to its numbered buffer**, including when that buffer is in a background tab. It remembers the installed change counter so an incoming update does not bounce back to the server. [Editor integration](src/editor.c)
+3. **The plugin applies received text directly to its numbered buffer**, including when that buffer is in a background tab. It also remembers that text as the last one it saw, so an incoming update does not bounce back to the server. [Editor integration](src/editor.c)
 
 Each message begins with a 12-byte header. The first four bytes are `V`, `S`, protocol version 1, and the message type. Two unsigned 32-bit values follow in network byte order, first the text length, then the revision. The receiver collects bytes until the whole message has arrived. [Protocol](src/protocol.c)
 
@@ -110,8 +110,8 @@ Every file starts with a comment that says what it does. A good reading order:
 | [`src/document.h`](src/document.h) / [`.c`](src/document.c) | Opening a shared file safely and saving edits with history, conflict copies, and atomic `rename()`. |
 | [`src/server.h`](src/server.h) / [`.c`](src/server.c) | The `poll()` loop: accepts clients, handles OPEN and EDIT, and sends STATE, SAVED, or FAILURE. |
 | [`src/server_main.c`](src/server_main.c) | `vimsync-server`: options, locking the folder, and the main loop. |
-| [`src/plugin.c`](src/plugin.c) | The editor side: the 75 ms timer, sending edits, applying updates, and saving drafts. |
-| [`src/editor.h`](src/editor.h) / [`.c`](src/editor.c) | Small wrappers that call Vim functions through Lua, such as `getbufline()` and `setbufline()`. |
+| [`src/plugin.c`](src/plugin.c) | The editor side: the 75 ms timer, sending edits, applying updates, and saving drafts. Read the "three texts" example at the top first. |
+| [`src/editor.h`](src/editor.h) / [`.c`](src/editor.c) | Small wrappers that call Vim functions, such as `getbufline()` and `setbufline()`. `call_vim()` works like `printf()`, so only the first section uses the Lua stack. |
 | [`src/launcher.c`](src/launcher.c) | `vimsync`: starts Neovim or Vim with the plugin loaded. |
 | [`tests/test.c`](tests/test.c) | The test suite. [`tests/connected.c`](tests/connected.c) lets it run without TCP. |
 

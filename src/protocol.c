@@ -25,25 +25,23 @@
  * Byte queue
  * ------------------------------------------------------------------------ */
 
-/* Add `size` bytes to the back of the queue, growing it if needed.
+/* Add `size` bytes to the back of the queue. realloc() makes the array
+ * exactly big enough for the old bytes plus the new ones.
  * Returns 0 on success, or -1 if we ran out of memory. */
 int queue_append(struct byte_queue *queue, const void *data, size_t size)
 {
-    if (queue->length + size > queue->capacity) {
-        /* Ask for double what we need, so we don't realloc on every append. */
-        size_t new_capacity = (queue->length + size) * 2;
-        unsigned char *bigger = realloc(queue->data, new_capacity);
-        if (bigger == NULL) {
-            return -1;
-        }
-        queue->data = bigger;
-        queue->capacity = new_capacity;
+    if (size == 0) {
+        return 0; /* nothing to add */
     }
 
-    if (size > 0) {
-        memcpy(queue->data + queue->length, data, size);
-        queue->length += size;
+    unsigned char *bigger = realloc(queue->data, queue->length + size);
+    if (bigger == NULL) {
+        return -1;
     }
+    queue->data = bigger;
+
+    memcpy(queue->data + queue->length, data, size);
+    queue->length += size;
     return 0;
 }
 

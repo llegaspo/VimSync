@@ -41,8 +41,7 @@ enum message_type {
 /* A growable array of bytes. We add at the back and remove from the front. */
 struct byte_queue {
     unsigned char *data;
-    size_t length;   /* bytes stored right now */
-    size_t capacity; /* bytes that fit before we have to realloc() */
+    size_t length; /* bytes stored right now */
 };
 
 /* Everything we need to talk over one socket. */

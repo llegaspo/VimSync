@@ -1,311 +1,67 @@
 /*
- * editor.c - talking to Vim / Neovim from C.
+ * editor.c - asking Vim or Neovim to do things (open a tab, read the
+ * buffer, change its lines, start a timer, ...).
  *
- * Our plugin is a Lua module written in C. Both editors give Lua a
- * function vim.call(name, args...) that runs a built-in Vim function such
- * as getbufline() or setbufvar(), and nearly everything here goes through it.
+ * Our plugin is a Lua module, and the editor only lets Lua code in. Both
+ * editors give Lua the function vim.call(), which runs any Vim function:
  *
- * A quick reminder of how the Lua C API works: you push values onto a
- * stack, and lua_call() pops a function plus its arguments and pushes the
- * results back.
- *   lua_push...(L, x)  put x on top of the stack
- *   lua_pop(L, n)      remove the top n values
- *   index -1           the top of the stack, -2 is the value below it, ...
- * The "stack:" comments below show what is on the stack after each line.
+ *     vim.call("getbufvar", 3, "changedtick")    -- like :echo getbufvar(3, "changedtick")
  *
- * Neovim and classic Vim mostly work the same way. The differences are
- * marked with VIMSYNC_CLASSIC, which the Makefile defines for the classic
- * Vim build.
+ * C code uses Lua through a "stack": you push the function and its
+ * arguments, call it, and the answer is left on top of the stack. Our
+ * call_vim() does all of that, and you use it a bit like printf():
+ *
+ *     call_vim(L, "getbufvar", "is", buf, "changedtick");
+ *     long count = pop_number(L);
+ *
+ * "is" says the arguments are an int and a string. pop_number() then
+ * takes the answer off the stack.
+ *
+ * Only the first section of this file uses the Lua stack directly. After
+ * that it's plain C, except for two marked spots (reading the lines of a
+ * list, and starting a timer).
+ *
+ * Neovim and classic Vim differ in two small ways. Those spots are marked
+ * with VIMSYNC_CLASSIC, which the Makefile defines for the classic Vim build.
  */
 #include "editor.h"
 
 #include <lauxlib.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------------
- * Helpers for calling Vim functions
+ * Talking to Lua: the only section that uses the Lua stack
+ *
+ *   lua_push...(L, x)  put x on top of the stack
+ *   lua_pop(L, n)      remove the top n values
+ *   index -1           the top of the stack, -2 is the value below it, ...
+ * The "stack:" comments show what is on the stack after each line.
  * ------------------------------------------------------------------------ */
 
-/* Calling a Vim function takes three steps:
- *   begin_vim_call(L, "name");  push the arguments;  end_vim_call(L, ...);
- * This first step pushes vim.call and the function's name. */
-static void begin_vim_call(lua_State *L, const char *function_name)
-{
-    lua_getglobal(L, "vim");          /* stack: vim */
-    lua_getfield(L, -1, "call");      /* stack: vim, vim.call */
-    lua_remove(L, -2);                /* stack: vim.call */
-    lua_pushstring(L, function_name); /* stack: vim.call, name */
-}
-
-/* Run vim.call(name, args...). It leaves `result_count` results on the stack. */
-static void end_vim_call(lua_State *L, int arg_count, int result_count)
-{
-    lua_call(L, arg_count + 1, result_count); /* +1: the name is an argument too */
-}
-
-/* Pop the value on top of the stack and return it as a number. Some Vim
- * functions give back true/false instead of 1/0, so handle both. */
-static long pop_number(lua_State *L)
-{
-    long value;
-    if (lua_isboolean(L, -1)) {
-        value = lua_toboolean(L, -1);
-    } else {
-        value = (long)lua_tointeger(L, -1);
-    }
-    lua_pop(L, 1);
-    return value;
-}
-
-/* len(list) for the list at stack position `index` (a positive index,
- * from lua_gettop()). The list stays where it is. */
-static long list_length(lua_State *L, int index)
-{
-    begin_vim_call(L, "len");
-    lua_pushvalue(L, index);
-    end_vim_call(L, 1, 1);
-    return pop_number(L);
-}
-
-#ifdef VIMSYNC_CLASSIC
-/* Classic Vim doesn't turn a plain Lua table into a Vim List or Dict for
- * us. This swaps the table on top of the stack for vim.list(table) or
- * vim.dict(table). */
+/* Classic Vim doesn't turn a Lua table into a Vim List or Dict by itself,
+ * so swap the table on top of the stack for vim.list(table) or
+ * vim.dict(table). Neovim converts tables by itself. */
 static void convert_table(lua_State *L, const char *kind)
 {
+#ifdef VIMSYNC_CLASSIC
     lua_getglobal(L, "vim");     /* stack: table, vim */
     lua_getfield(L, -1, kind);   /* stack: table, vim, vim.list */
     lua_remove(L, -2);           /* stack: table, vim.list */
     lua_insert(L, -2);           /* stack: vim.list, table */
-    lua_call(L, 1, 1);           /* stack: converted table */
-}
+    lua_call(L, 1, 1);           /* stack: the converted table */
 #else
-/* Neovim converts plain Lua tables by itself, so there is nothing to do. */
-static void convert_table(lua_State *L, const char *kind)
-{
     (void)L;
     (void)kind;
-}
 #endif
-
-/* getbufvar(buf, name): leaves the value on the stack. */
-static void push_buffer_variable(lua_State *L, int buf, const char *name)
-{
-    begin_vim_call(L, "getbufvar");
-    lua_pushinteger(L, buf);
-    lua_pushstring(L, name);
-    end_vim_call(L, 2, 1);
 }
 
-/* setbufvar(buf, name, value) for a number value */
-static void set_buffer_number(lua_State *L, int buf, const char *name, long value)
-{
-    begin_vim_call(L, "setbufvar");
-    lua_pushinteger(L, buf);
-    lua_pushstring(L, name);
-    lua_pushinteger(L, value);
-    end_vim_call(L, 3, 0);
-}
-
-/* setbufvar(buf, name, value) for a string value */
-static void set_buffer_string(lua_State *L, int buf, const char *name, const char *value)
-{
-    begin_vim_call(L, "setbufvar");
-    lua_pushinteger(L, buf);
-    lua_pushstring(L, name);
-    lua_pushstring(L, value);
-    end_vim_call(L, 3, 0);
-}
-
-/* ------------------------------------------------------------------------
- * Editor functions used by plugin.c
- * ------------------------------------------------------------------------ */
-
-/* Run an Ex command, like typing ":<command>". */
-void editor_run_command(lua_State *L, const char *command)
-{
-    lua_getglobal(L, "vim");
-#ifdef VIMSYNC_CLASSIC
-    lua_getfield(L, -1, "command");       /* stack: vim, vim.command */
-#else
-    lua_getfield(L, -1, "api");           /* stack: vim, vim.api */
-    lua_remove(L, -2);                    /* stack: vim.api */
-    lua_getfield(L, -1, "nvim_command");  /* stack: vim.api, nvim_command */
-#endif
-    lua_remove(L, -2);                    /* stack: the command function */
-    lua_pushstring(L, command);
-    lua_call(L, 1, 0);
-}
-
-/* Show "VimSync: <message>" at the bottom of the editor. */
-void editor_print(lua_State *L, const char *message)
-{
-    lua_getglobal(L, "print");
-    lua_pushfstring(L, "VimSync: %s", message);
-    lua_call(L, 1, 0);
-}
-
-/* Open a new tab for the shared document and return its buffer number. */
-int editor_open_shared_tab(lua_State *L, const char *address)
-{
-    /* We send and receive UTF-8, so the editor has to use UTF-8 too. */
-    begin_vim_call(L, "eval");
-    lua_pushstring(L, "&encoding");
-    end_vim_call(L, 1, 1);
-    const char *encoding = lua_tostring(L, -1);
-    bool is_utf8 = encoding != NULL && strcmp(encoding, "utf-8") == 0;
-    lua_pop(L, 1);
-    if (!is_utf8) {
-        return luaL_error(L, "Set the editor encoding to utf-8 before connecting");
-    }
-
-    /* Open an empty tab and find out its buffer number. */
-    editor_run_command(L, "noautocmd keepalt tabnew");
-    begin_vim_call(L, "bufnr");
-    lua_pushstring(L, "%");
-    end_vim_call(L, 1, 1);
-    int buf = (int)pop_number(L);
-
-    /* buftype=acwrite: ":w" runs our BufWriteCmd handler instead of
-     *                  writing a local file.
-     * bufhidden=hide:  keep the buffer loaded while its tab is hidden, so
-     *                  it still gets updates in the background. */
-    editor_run_command(L, "setlocal buftype=acwrite bufhidden=hide noswapfile nomodeline nofixendofline");
-
-    /* Name the buffer "vimsync://<buf>/<address>" so the user can see
-     * what it is. fnameescape() escapes spaces and other special characters. */
-    begin_vim_call(L, "fnameescape");
-    lua_pushfstring(L, "vimsync://%d/%s", buf, address);
-    end_vim_call(L, 1, 1);                       /* stack: escaped name */
-    lua_pushfstring(L, "silent noautocmd keepalt file %s", lua_tostring(L, -1));
-    editor_run_command(L, lua_tostring(L, -1));  /* stack: escaped name, command */
-    lua_pop(L, 2);
-
-    /* ":w" calls VimSync.save(buf). Closing the buffer calls VimSync.detach(buf). */
-    char command[160];
-    snprintf(command, sizeof(command),
-             "autocmd VimSyncEvents BufWriteCmd <buffer=%d> lua VimSync.save(%d)", buf, buf);
-    editor_run_command(L, command);
-    snprintf(command, sizeof(command),
-             "autocmd VimSyncEvents BufUnload <buffer=%d> lua VimSync.detach(%d)", buf, buf);
-    editor_run_command(L, command);
-    return buf;
-}
-
-int editor_buffer_is_loaded(lua_State *L, int buf)
-{
-    begin_vim_call(L, "bufloaded");
-    lua_pushinteger(L, buf);
-    end_vim_call(L, 1, 1);
-    return (int)pop_number(L);
-}
-
-struct buffer_state editor_get_buffer_state(lua_State *L, int buf)
-{
-    struct buffer_state state;
-
-    push_buffer_variable(L, buf, "changedtick");
-    state.change_count = pop_number(L);
-
-    push_buffer_variable(L, buf, "&endofline");
-    state.ends_with_newline = (int)pop_number(L);
-
-    push_buffer_variable(L, buf, "&fileformat");
-    const char *format = lua_tostring(L, -1);
-    if (format != NULL && strcmp(format, "dos") == 0) {
-        state.line_ending = ENDING_DOS;
-    } else if (format != NULL && strcmp(format, "unix") == 0) {
-        state.line_ending = ENDING_UNIX;
-    } else {
-        state.line_ending = ENDING_UNKNOWN;
-    }
-    lua_pop(L, 1);
-
-    return state;
-}
-
-/*
- * Read the whole buffer as one malloc'd string, the same bytes the file
- * would have on disk. Returns NULL and fills `error` if the buffer holds
- * something we can't sync.
- */
-char *editor_read_buffer(lua_State *L, int buf, struct buffer_state state, char *error)
-{
-    if (state.line_ending == ENDING_UNKNOWN) {
-        strcpy(error, "Choose unix or dos fileformat");
-        return NULL;
-    }
-    const char *newline = "\n";
-    if (state.line_ending == ENDING_DOS) {
-        newline = "\r\n";
-    }
-
-    /* Get every line as a list: getbufline(buf, 1, "$") */
-    begin_vim_call(L, "getbufline");
-    lua_pushinteger(L, buf);
-    lua_pushinteger(L, 1);
-    lua_pushstring(L, "$");
-    end_vim_call(L, 3, 1);                  /* stack: lines */
-    int lines_index = lua_gettop(L);
-    long line_count = list_length(L, lines_index);
-
-    /* Glue the lines together. A byte_queue works as a growable string. */
-    struct byte_queue text = {0};
-    for (long i = 1; i <= line_count; i++) {
-        lua_pushinteger(L, i);
-        lua_gettable(L, lines_index);       /* stack: lines, line i */
-        size_t length;
-        const char *line = lua_tolstring(L, -1, &length);
-
-        /* Every line ends with a newline, except the last one when
-         * 'endofline' is off. */
-        size_t ending_length = 0;
-        if (i < line_count || state.ends_with_newline) {
-            ending_length = strlen(newline);
-        }
-
-        /* Vim shows a NUL byte inside a line as "\n", so a '\n' in a line
-         * means binary data. A '\r' would break our line endings. */
-        bool bad_line = line == NULL ||
-                        memchr(line, '\n', length) != NULL ||
-                        memchr(line, '\r', length) != NULL ||
-                        !is_valid_text(line, length);
-        bool too_big = text.length + length + ending_length > MAX_TEXT_SIZE;
-        if (bad_line || too_big) {
-            strcpy(error, "Buffer exceeds 256 KiB or contains unsupported binary/text characters");
-            lua_pop(L, 2);                  /* the line and the list */
-            free(text.data);
-            return NULL;
-        }
-
-        bool ok = queue_append(&text, line, length) == 0 &&
-                  queue_append(&text, newline, ending_length) == 0;
-        lua_pop(L, 1);                      /* stack: lines */
-        if (!ok) {
-            strcpy(error, "Out of memory while reading buffer");
-            lua_pop(L, 1);
-            free(text.data);
-            return NULL;
-        }
-    }
-    lua_pop(L, 1);                          /* stack: (empty again) */
-
-    /* End with '\0' so the result is a normal C string. */
-    if (queue_append(&text, "", 1) < 0) {
-        strcpy(error, "Out of memory");
-        free(text.data);
-        return NULL;
-    }
-    return (char *)text.data;
-}
-
-/* Split text into lines and push them as a Lua table {"line 1", "line 2", ...}.
- * The "\n" or "\r\n" at the end of each line is left out.
- * Returns the number of lines. */
-static int push_lines_table(lua_State *L, const char *text)
+/* Push `text` as a list of its lines: "one\ntwo\n" becomes ["one", "two"].
+ * The "\n" or "\r\n" at the end of each line is left out. */
+static void push_lines(lua_State *L, const char *text)
 {
     lua_newtable(L);
     int count = 0;
@@ -324,7 +80,7 @@ static int push_lines_table(lua_State *L, const char *text)
 
         lua_pushlstring(L, line, length);
         count++;
-        lua_rawseti(L, -2, count);          /* table[count] = line */
+        lua_rawseti(L, -2, count);          /* list[count] = line */
 
         if (newline == NULL) {
             break;                          /* that was the last line */
@@ -334,20 +90,302 @@ static int push_lines_table(lua_State *L, const char *text)
             break;                          /* text ended with a newline */
         }
     }
+    convert_table(L, "list");
+}
+
+/* Push vim.call and the name of the Vim function we want it to run. */
+static void push_vim_call(lua_State *L, const char *function)
+{
+    lua_getglobal(L, "vim");          /* stack: vim */
+    lua_getfield(L, -1, "call");      /* stack: vim, vim.call */
+    lua_remove(L, -2);                /* stack: vim.call */
+    lua_pushstring(L, function);      /* stack: vim.call, name */
+}
+
+/*
+ * Run the Vim function `function` and leave its answer on the stack.
+ * `types` has one letter per argument, like a printf() format:
+ *   'i'  an int
+ *   's'  a string
+ *   'L'  a string, passed to Vim as a list of its lines (see push_lines)
+ * Example:  call_vim(L, "setbufvar", "isi", buf, "&modified", 1);
+ * Always take the answer off with pop_number(), pop_string() or pop_ignore().
+ */
+static void call_vim(lua_State *L, const char *function, const char *types, ...)
+{
+    push_vim_call(L, function);       /* stack: vim.call, name */
+
+    va_list args;
+    va_start(args, types);
+    for (int i = 0; types[i] != '\0'; i++) {
+        if (types[i] == 'i') {
+            lua_pushinteger(L, va_arg(args, int));
+        } else if (types[i] == 's') {
+            lua_pushstring(L, va_arg(args, const char *));
+        } else {
+            push_lines(L, va_arg(args, const char *));
+        }
+    }
+    va_end(args);                     /* stack: vim.call, name, arguments... */
+
+    int arg_count = 1 + (int)strlen(types); /* +1: the name is an argument too */
+    lua_call(L, arg_count, 1);        /* stack: the answer */
+}
+
+/* Take the answer off the stack as a number. Some Vim functions answer
+ * true/false instead of 1/0, so accept both. */
+static long pop_number(lua_State *L)
+{
+    long value;
+    if (lua_isboolean(L, -1)) {
+        value = lua_toboolean(L, -1);
+    } else {
+        value = (long)lua_tointeger(L, -1);
+    }
+    lua_pop(L, 1);
+    return value;
+}
+
+/* Take the answer off the stack as a string (malloc'd, so free() it).
+ * Anything that isn't a string becomes "". */
+static char *pop_string(lua_State *L)
+{
+    const char *value = lua_tostring(L, -1);
+    if (value == NULL) {
+        value = "";
+    }
+    char *copy = strdup(value);
+    lua_pop(L, 1);
+    if (copy == NULL) {
+        luaL_error(L, "Out of memory");
+    }
+    return copy;
+}
+
+/* Take the answer off the stack when we don't need it. */
+static void pop_ignore(lua_State *L)
+{
+    lua_pop(L, 1);
+}
+
+/* len(list) for a list somewhere on the stack. `index` is its position
+ * from the bottom (from lua_gettop()), so it stays right while we push. */
+static long list_length(lua_State *L, int index)
+{
+    push_vim_call(L, "len");
+    lua_pushvalue(L, index);          /* stack: ..., vim.call, "len", list */
+    lua_call(L, 2, 1);                /* stack: ..., length */
+    return pop_number(L);
+}
+
+/* Run an Ex command, like typing ":<command>". */
+void editor_run_command(lua_State *L, const char *command)
+{
+    lua_getglobal(L, "vim");
+#ifdef VIMSYNC_CLASSIC
+    lua_getfield(L, -1, "command");       /* stack: vim, vim.command */
+#else
+    lua_getfield(L, -1, "api");           /* stack: vim, vim.api */
+    lua_remove(L, -2);                    /* stack: vim.api */
+    lua_getfield(L, -1, "nvim_command");  /* stack: vim.api, nvim_command */
+#endif
+    lua_remove(L, -2);                    /* stack: the command function */
+    lua_pushstring(L, command);
+    lua_call(L, 1, 0);                    /* stack: (empty again) */
+}
+
+/* Show "VimSync: <message>" at the bottom of the editor. */
+void editor_print(lua_State *L, const char *message)
+{
+    lua_getglobal(L, "print");
+    lua_pushfstring(L, "VimSync: %s", message);
+    lua_call(L, 1, 0);
+}
+
+/* ------------------------------------------------------------------------
+ * Small helpers (plain C from here on)
+ * ------------------------------------------------------------------------ */
+
+/* setbufvar(buf, name, value) for a number value */
+static void set_buffer_number(lua_State *L, int buf, const char *name, int value)
+{
+    call_vim(L, "setbufvar", "isi", buf, name, value);
+    pop_ignore(L);
+}
+
+/* setbufvar(buf, name, value) for a string value */
+static void set_buffer_string(lua_State *L, int buf, const char *name, const char *value)
+{
+    call_vim(L, "setbufvar", "iss", buf, name, value);
+    pop_ignore(L);
+}
+
+/* How many lines push_lines() makes from `text`:
+ * "a\nb" has 2 lines, and so does "a\nb\n". */
+static int count_lines(const char *text)
+{
+    int count = 1;
+    for (const char *p = text; *p != '\0'; p++) {
+        /* A newline starts another line, unless it is the last character. */
+        if (*p == '\n' && p[1] != '\0') {
+            count++;
+        }
+    }
     return count;
 }
 
-/* Does the buffer have a line number `line`? getbufline() gives an empty
- * list when it doesn't. */
+/* Does the buffer have a line number `line`? */
 static bool buffer_has_line(lua_State *L, int buf, int line)
 {
-    begin_vim_call(L, "getbufline");
-    lua_pushinteger(L, buf);
-    lua_pushinteger(L, line);
-    end_vim_call(L, 2, 1);                  /* stack: list */
-    long length = list_length(L, lua_gettop(L));
-    lua_pop(L, 1);
-    return length > 0;
+    /* getbufline() gives an empty list for a line that doesn't exist. */
+    char expression[64];
+    snprintf(expression, sizeof(expression), "len(getbufline(%d, %d))", buf, line);
+    call_vim(L, "eval", "s", expression);
+    return pop_number(L) > 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Editor functions used by plugin.c
+ * ------------------------------------------------------------------------ */
+
+/* Open a new tab for the shared document and return its buffer number. */
+int editor_open_shared_tab(lua_State *L, const char *address)
+{
+    /* We send and receive UTF-8, so the editor has to use UTF-8 too. */
+    call_vim(L, "eval", "s", "&encoding");
+    char *encoding = pop_string(L);
+    bool is_utf8 = strcmp(encoding, "utf-8") == 0;
+    free(encoding);
+    if (!is_utf8) {
+        return luaL_error(L, "Set the editor encoding to utf-8 before connecting");
+    }
+
+    /* Open an empty tab and find out its buffer number. */
+    editor_run_command(L, "noautocmd keepalt tabnew");
+    call_vim(L, "bufnr", "s", "%");
+    int buf = (int)pop_number(L);
+
+    /* buftype=acwrite: ":w" runs our BufWriteCmd handler instead of
+     *                  writing a local file.
+     * bufhidden=hide:  keep the buffer loaded while its tab is hidden, so
+     *                  it still gets updates in the background. */
+    editor_run_command(L, "setlocal buftype=acwrite bufhidden=hide noswapfile nomodeline nofixendofline");
+
+    /* Name the buffer "vimsync://<buf>/<address>" so the user can see what
+     * it is. fnameescape() puts a backslash before spaces and other special
+     * characters, so the name can never be more than twice as long.
+     * (parse_address() already made sure the address isn't too long.) */
+    char name[MAX_PATH_LENGTH + 128];
+    snprintf(name, sizeof(name), "vimsync://%d/%s", buf, address);
+    call_vim(L, "fnameescape", "s", name);
+    char *escaped = pop_string(L);
+    char command[2 * sizeof(name) + 64];
+    snprintf(command, sizeof(command), "silent noautocmd keepalt file %s", escaped);
+    free(escaped);
+    editor_run_command(L, command);
+
+    /* ":w" calls VimSync.save(buf). Closing the buffer calls VimSync.detach(buf). */
+    snprintf(command, sizeof(command),
+             "autocmd VimSyncEvents BufWriteCmd <buffer=%d> lua VimSync.save(%d)", buf, buf);
+    editor_run_command(L, command);
+    snprintf(command, sizeof(command),
+             "autocmd VimSyncEvents BufUnload <buffer=%d> lua VimSync.detach(%d)", buf, buf);
+    editor_run_command(L, command);
+    return buf;
+}
+
+int editor_buffer_is_loaded(lua_State *L, int buf)
+{
+    call_vim(L, "bufloaded", "i", buf);
+    return (int)pop_number(L);
+}
+
+/*
+ * Read the whole buffer as one malloc'd string, the same bytes the file
+ * would have on disk. Returns NULL and fills `error` if the buffer holds
+ * something we can't sync.
+ */
+char *editor_read_buffer(lua_State *L, int buf, char *error)
+{
+    /* How do lines end? The 'fileformat' option says "unix" for "\n" and
+     * "dos" for "\r\n". We don't support anything else (like "mac"). */
+    call_vim(L, "getbufvar", "is", buf, "&fileformat");
+    char *format = pop_string(L);
+    const char *newline = NULL;
+    if (strcmp(format, "unix") == 0) {
+        newline = "\n";
+    } else if (strcmp(format, "dos") == 0) {
+        newline = "\r\n";
+    }
+    free(format);
+    if (newline == NULL) {
+        strcpy(error, "Choose unix or dos fileformat");
+        return NULL;
+    }
+
+    /* Does the last line end with a newline too? (the 'endofline' option) */
+    call_vim(L, "getbufvar", "is", buf, "&endofline");
+    bool last_line_has_newline = pop_number(L) != 0;
+
+    /* getbufline(buf, 1, "$") answers with a list of every line.
+     * Marked spot: we keep that list on the Lua stack while we read the
+     * lines out of it, so this loop uses the stack directly. */
+    call_vim(L, "getbufline", "iis", buf, 1, "$");  /* stack: list */
+    int list = lua_gettop(L);                       /* where the list is */
+    long line_count = list_length(L, list);
+
+    /* The text can never be longer than MAX_TEXT_SIZE, so we simply make
+     * room for that much (+1 for the '\0') instead of growing as we go. */
+    char *text = malloc(MAX_TEXT_SIZE + 1);
+    if (text == NULL) {
+        lua_pop(L, 1);                      /* stack: (empty again) */
+        strcpy(error, "Out of memory");
+        return NULL;
+    }
+    size_t used = 0;
+
+    /* Copy the lines one after another into `text`. */
+    const char *problem = NULL;
+    for (long i = 1; i <= line_count && problem == NULL; i++) {
+        lua_pushinteger(L, i);
+        lua_gettable(L, list);              /* stack: list, line i */
+        size_t length;
+        const char *line = lua_tolstring(L, -1, &length);
+
+        /* Every line ends with a newline, except the last one when
+         * 'endofline' is off. */
+        size_t ending_length = 0;
+        if (i < line_count || last_line_has_newline) {
+            ending_length = strlen(newline);
+        }
+
+        /* Vim shows a NUL byte inside a line as "\n", so a '\n' in a line
+         * means binary data. A '\r' would break our line endings. */
+        bool bad_line = line == NULL ||
+                        memchr(line, '\n', length) != NULL ||
+                        memchr(line, '\r', length) != NULL ||
+                        !is_valid_text(line, length);
+        bool too_big = used + length + ending_length > MAX_TEXT_SIZE;
+
+        if (bad_line || too_big) {
+            problem = "Buffer exceeds 256 KiB or contains unsupported binary/text characters";
+        } else {
+            memcpy(text + used, line, length);
+            used += length;
+            memcpy(text + used, newline, ending_length);
+            used += ending_length;
+        }
+        lua_pop(L, 1);                      /* stack: list */
+    }
+    lua_pop(L, 1);                          /* stack: (empty again) */
+
+    if (problem != NULL) {
+        strcpy(error, problem);
+        free(text);
+        return NULL;
+    }
+    text[used] = '\0'; /* end with '\0' so it is a normal C string */
+    return text;
 }
 
 /* Replace everything in the buffer with `text`. */
@@ -355,23 +393,15 @@ void editor_replace_buffer(lua_State *L, int buf, const char *text)
 {
     /* setbufline(buf, 1, lines) overwrites the buffer from line 1 down,
      * all in one editor call, so the user never sees half an update. */
-    begin_vim_call(L, "setbufline");
-    lua_pushinteger(L, buf);
-    lua_pushinteger(L, 1);
-    int line_count = push_lines_table(L, text);
-    convert_table(L, "list");
-    end_vim_call(L, 3, 1);
+    call_vim(L, "setbufline", "iiL", buf, 1, text);
     if (pop_number(L) != 0) {
         luaL_error(L, "Could not replace the shared buffer");
     }
 
     /* If the old text had more lines, delete the leftovers at the end. */
+    int line_count = count_lines(text);
     if (buffer_has_line(L, buf, line_count + 1)) {
-        begin_vim_call(L, "deletebufline");
-        lua_pushinteger(L, buf);
-        lua_pushinteger(L, line_count + 1);
-        lua_pushstring(L, "$");
-        end_vim_call(L, 3, 1);
+        call_vim(L, "deletebufline", "iis", buf, line_count + 1, "$");
         if (pop_number(L) != 0) {
             luaL_error(L, "Could not remove old lines");
         }
@@ -411,21 +441,22 @@ void editor_detach_buffer(lua_State *L, int buf)
  * Returns the timer's id (for editor_stop_timer). */
 int editor_start_timer(lua_State *L, int interval_ms, lua_CFunction callback)
 {
-    /* timer_start(interval, callback, {"repeat": -1})   -1 = repeat forever */
-    begin_vim_call(L, "timer_start");
-    lua_pushinteger(L, interval_ms);
-    lua_pushcfunction(L, callback);
-    lua_newtable(L);
+    /* timer_start(interval, callback, {"repeat": -1})   -1 = repeat forever
+     * Marked spot: call_vim() can't pass a C function or a dictionary,
+     * so we push these arguments by hand. */
+    push_vim_call(L, "timer_start");        /* stack: vim.call, name */
+    lua_pushinteger(L, interval_ms);        /* stack: ..., interval */
+    lua_pushcfunction(L, callback);         /* stack: ..., interval, callback */
+    lua_newtable(L);                        /* stack: ..., callback, {} */
     lua_pushinteger(L, -1);
-    lua_setfield(L, -2, "repeat");
+    lua_setfield(L, -2, "repeat");          /* stack: ..., callback, {repeat = -1} */
     convert_table(L, "dict");
-    end_vim_call(L, 3, 1);
+    lua_call(L, 4, 1);                      /* stack: timer id */
     return (int)pop_number(L);
 }
 
 void editor_stop_timer(lua_State *L, int timer)
 {
-    begin_vim_call(L, "timer_stop");
-    lua_pushinteger(L, timer);
-    end_vim_call(L, 1, 0);
+    call_vim(L, "timer_stop", "i", timer);
+    pop_ignore(L);
 }
